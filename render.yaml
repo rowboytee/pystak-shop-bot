@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: pystak-shop-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: MIN_DEPOSIT
+        value: "50"
+      - key: REFERRAL_BONUS
+        value: "10"
+      - key: SUPPORT_USERNAME
+        value: "Pystak71"
