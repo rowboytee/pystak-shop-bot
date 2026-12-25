@@ -184,12 +184,6 @@ class Database:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_accounts_bot_country_status
-                    ON accounts (bot_id, country_id, status);
-
-                CREATE INDEX IF NOT EXISTS idx_accounts_bot_buyer
-                    ON accounts (bot_id, buyer_id, sold_at DESC);
-
                 CREATE TABLE IF NOT EXISTS deposits (
                     id SERIAL PRIMARY KEY,
                     bot_id INTEGER NOT NULL DEFAULT 1,
@@ -235,23 +229,20 @@ class Database:
                 );
                 """
             )
-            # Safe migrations for pre-existing tables from v1
+            # Safe migrations for pre-existing tables from v1 (BEFORE creating bot_id indexes!)
             for stmt in [
                 "ALTER TABLE countries ADD COLUMN IF NOT EXISTS bot_id INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS bot_id INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE deposits ADD COLUMN IF NOT EXISTS bot_id INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE countries DROP CONSTRAINT IF EXISTS countries_name_key",
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_countries_bot_name ON countries (bot_id, name)",
+                "CREATE INDEX IF NOT EXISTS idx_accounts_bot_country_status ON accounts (bot_id, country_id, status)",
+                "CREATE INDEX IF NOT EXISTS idx_accounts_bot_buyer ON accounts (bot_id, buyer_id, sold_at DESC)",
             ]:
                 try:
                     await conn.execute(stmt)
                 except Exception:
                     pass
-            try:
-                await conn.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_countries_bot_name ON countries (bot_id, name)"
-                )
-            except Exception:
-                pass
 
     async def _init_sqlite(self) -> None:
         async with self._sqlite_conn() as conn:
@@ -313,12 +304,6 @@ class Database:
                     FOREIGN KEY (country_id) REFERENCES countries (id) ON DELETE CASCADE
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_accounts_bot_country_status
-                    ON accounts (bot_id, country_id, status);
-
-                CREATE INDEX IF NOT EXISTS idx_accounts_bot_buyer
-                    ON accounts (bot_id, buyer_id, sold_at DESC);
-
                 CREATE TABLE IF NOT EXISTS deposits (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     bot_id INTEGER NOT NULL DEFAULT 1,
@@ -377,6 +362,12 @@ class Database:
                 cols = {r["name"] for r in await cur.fetchall()}
                 if col_def[0] not in cols:
                     await conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_def[0]} {col_def[1]}")
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_accounts_bot_country_status ON accounts (bot_id, country_id, status)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_accounts_bot_buyer ON accounts (bot_id, buyer_id, sold_at DESC)"
+            )
             await conn.commit()
 
     # ---------------- BOTS (MAIN & PARTNER) ----------------
