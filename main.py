@@ -7,6 +7,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 
+from bot_manager import bot_manager
 from config import ADMIN_ID, BOT_TOKEN, PORT
 from database import db
 from handlers import admin, payments, user
@@ -22,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 async def _start_health_server(port: int) -> web.AppRunner:
-    """Starts a lightweight HTTP server for Render/Koyeb health checks & UptimeRobot pings."""
+    """Lightweight HTTP server for Railway/Render health checks."""
     app = web.Application()
 
     async def handle_health(_request: web.Request) -> web.Response:
@@ -46,38 +47,45 @@ async def main() -> None:
 
     health_runner = await _start_health_server(PORT)
 
-    bot = Bot(
-        token=BOT_TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-
-    async def _notify_admin(text: str) -> None:
-        await bot.send_message(ADMIN_ID, text, parse_mode="HTML")
-
-    vpn_manager.set_notifier(_notify_admin)
-
     dp = Dispatcher(storage=MemoryStorage())
-
-    # Outer middleware for ban & force-subscribe checks
     dp.message.outer_middleware(AccessMiddleware())
     dp.callback_query.outer_middleware(AccessMiddleware())
 
-    # Register routers (admin first so admin commands/buttons match cleanly)
     dp.include_router(admin.router)
     dp.include_router(payments.router)
     dp.include_router(user.router)
 
-    me = await bot.get_me()
-    logger.info("Бот запущен: @%s", me.username)
+    bot_manager.attach_dispatcher(dp)
 
+    # Validate and register Main Bot in DB
+    ok, tg_id, uname, err = await bot_manager.validate_token(BOT_TOKEN)
+    if not ok:
+        raise RuntimeError(f"Неверный BOT_TOKEN главного бота: {err}")
+
+    main_row = await db.ensure_main_bot(BOT_TOKEN, tg_id, uname)
+    await bot_manager.start_bot_from_row(main_row)
+    await bot_manager.start_all_active_partners()
+
+    async def _notify_admin(text: str) -> None:
+        main_bot = bot_manager.get_running_bot(int(main_row["id"]))
+        if main_bot:
+            await main_bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+
+    vpn_manager.set_notifier(_notify_admin)
+
+    logger.info("Мультибот-платформа запущена! Главный бот: @%s", uname)
+
+    stop_event = asyncio.Event()
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        await stop_event.wait()
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        pass
     finally:
+        await bot_manager.stop_all()
         await tg_manager.close_all_pending()
-        await bot.session.close()
         await health_runner.cleanup()
         await db.close()
-        logger.info("Бот остановлен.")
+        logger.info("Все боты остановлены.")
 
 
 if __name__ == "__main__":

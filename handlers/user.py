@@ -6,7 +6,8 @@ from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
-from config import ADMIN_ID, MENU_PHOTO_ID, REFERRAL_BONUS, WELCOME_PHOTO_ID
+from bot_manager import BotInfo
+from config import REFERRAL_BONUS
 from database import db
 from handlers.utils import check_user_subscription, smart_edit
 from keyboards import (
@@ -20,6 +21,7 @@ from keyboards import (
     order_code_kb,
     order_logout_confirm_kb,
     profile_kb,
+    review_prompt_kb,
     shop_countries_kb,
     welcome_kb,
 )
@@ -33,8 +35,24 @@ logger = logging.getLogger(__name__)
 router = Router(name="user")
 
 
+async def _main_menu_markup(bot_info: BotInfo):
+    reqs = await db.get_requisites(bot_info.db_id)
+    return main_menu_kb(
+        support_username=reqs["support_username"],
+        reviews_url=reqs["reviews_url"],
+        is_main=bot_info.is_main,
+    )
+
+
 @router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
+async def cmd_start(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    bot_info: BotInfo,
+    is_super_admin: bool,
+    is_bot_admin: bool,
+) -> None:
     await state.clear()
     user = message.from_user
     if not user:
@@ -45,7 +63,9 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     if len(parts) >= 2 and parts[1].isdigit():
         referrer_id = int(parts[1])
 
-    is_new, ref_linked = await db.register_user(user.id, user.username, referrer_id)
+    is_new, ref_linked = await db.register_user(
+        bot_info.db_id, user.id, user.username, referrer_id
+    )
     if is_new and ref_linked and referrer_id:
         try:
             display = f"@{user.username}" if user.username else f"ID: {user.id}"
@@ -60,54 +80,59 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
         "• Кнопка полного выхода бота с аккаунта после входа\n\n"
         "Нажмите кнопку ниже, чтобы продолжить ⬇️"
     )
-    if WELCOME_PHOTO_ID:
+    welcome_photo = await db.get_bot_setting(bot_info.db_id, "photo_welcome", "")
+    if welcome_photo:
         try:
             await message.answer_photo(
-                WELCOME_PHOTO_ID, caption=caption, reply_markup=welcome_kb(), parse_mode="HTML"
+                welcome_photo, caption=caption, reply_markup=welcome_kb(), parse_mode="HTML"
             )
         except Exception:
             await message.answer(caption, reply_markup=welcome_kb(), parse_mode="HTML")
     else:
         await message.answer(caption, reply_markup=welcome_kb(), parse_mode="HTML")
 
-    if user.id == ADMIN_ID:
-        await message.answer("⚙️ Панель администратора активна:", reply_markup=admin_reply_kb())
+    if is_bot_admin:
+        await message.answer(
+            "⚙️ Панель администратора активна:",
+            reply_markup=admin_reply_kb(is_super_admin=is_super_admin),
+        )
 
 
 @router.callback_query(F.data == "check_subscription")
-async def cb_check_subscription(call: CallbackQuery, bot: Bot) -> None:
-    if await check_user_subscription(bot, call.from_user.id):
+async def cb_check_subscription(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> None:
+    if await check_user_subscription(bot, bot_info.db_id, call.from_user.id):
         await call.answer("✅ Подписка подтверждена!")
+        menu_photo = await db.get_bot_setting(bot_info.db_id, "photo_menu", "")
         await smart_edit(
             call,
             "<b>📱 Главное меню</b>\n\nВыберите действие:",
-            main_menu_kb(),
-            photo=MENU_PHOTO_ID or None,
+            await _main_menu_markup(bot_info),
+            photo=menu_photo or None,
         )
     else:
         await call.answer("❌ Вы подписались не на все каналы!", show_alert=True)
 
 
 @router.callback_query(F.data == "main_menu")
-async def cb_main_menu(call: CallbackQuery, state: FSMContext) -> None:
+async def cb_main_menu(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
     await state.clear()
     await call.answer()
+    menu_photo = await db.get_bot_setting(bot_info.db_id, "photo_menu", "")
     await smart_edit(
         call,
         "<b>📱 Главное меню</b>\n\nВыберите действие:",
-        main_menu_kb(),
-        photo=MENU_PHOTO_ID or None,
+        await _main_menu_markup(bot_info),
+        photo=menu_photo or None,
     )
 
 
 @router.callback_query(F.data == "profile")
-async def cb_profile(call: CallbackQuery, bot: Bot) -> None:
+async def cb_profile(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
     uid = call.from_user.id
-    u = await db.get_or_create_user(uid, call.from_user.username)
-    refs_cnt = await db.get_referrals_count(uid)
-    me = await bot.get_me()
-    ref_link = f"https://t.me/{me.username}?start={uid}"
+    u = await db.get_or_create_user(bot_info.db_id, uid, call.from_user.username)
+    refs_cnt = await db.get_referrals_count(bot_info.db_id, uid)
+    ref_link = f"https://t.me/{bot_info.username}?start={uid}"
     username = f"@{call.from_user.username}" if call.from_user.username else "Не указан"
 
     text = (
@@ -122,22 +147,25 @@ async def cb_profile(call: CallbackQuery, bot: Bot) -> None:
         f"<code>{ref_link}</code>\n\n"
         f"Приглашайте друзей и получайте <b>{REFERRAL_BONUS:g} ₽</b> за их пополнения!"
     )
-    await smart_edit(call, text, profile_kb())
+    prof_photo = await db.get_bot_setting(bot_info.db_id, "photo_profile", "")
+    await smart_edit(call, text, profile_kb(), photo=prof_photo or None)
 
 
 # ---------------- SHOP & PURCHASE ----------------
 
 
 @router.callback_query(F.data == "shop")
-async def cb_shop(call: CallbackQuery) -> None:
+async def cb_shop(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
-    countries = await db.list_countries(only_in_stock=True)
+    shop_photo = await db.get_bot_setting(bot_info.db_id, "photo_shop", "")
+    countries = await db.list_countries(bot_info.db_id, only_in_stock=True)
     if not countries:
         await smart_edit(
             call,
             "😔 <b>Сейчас нет доступных аккаунтов в наличии.</b>\n\n"
             "Загляните чуть позже — мы регулярно пополняем склад!",
             back_to_main_kb(),
+            photo=shop_photo or None,
         )
         return
 
@@ -145,14 +173,15 @@ async def cb_shop(call: CallbackQuery) -> None:
         call,
         "🛒 <b>Выберите страну</b>\n\nВ списке показаны только страны в наличии:",
         shop_countries_kb(countries),
+        photo=shop_photo or None,
     )
 
 
 @router.callback_query(F.data.startswith("country:"))
-async def cb_country_detail(call: CallbackQuery) -> None:
+async def cb_country_detail(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
     country_id = int(call.data.split(":")[1])
-    country = await db.get_country(country_id)
+    country = await db.get_country(bot_info.db_id, country_id)
     if not country or country["stock"] <= 0:
         await smart_edit(
             call,
@@ -161,7 +190,7 @@ async def cb_country_detail(call: CallbackQuery) -> None:
         )
         return
 
-    u = await db.get_or_create_user(call.from_user.id, call.from_user.username)
+    u = await db.get_or_create_user(bot_info.db_id, call.from_user.id, call.from_user.username)
     text = (
         f"{country['flag']} <b>{country['name']}</b>\n\n"
         f"💰 <b>Цена:</b> {country['price']:g} ₽\n"
@@ -173,11 +202,12 @@ async def cb_country_detail(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("buy:"))
-async def cb_buy_account(call: CallbackQuery, bot: Bot) -> None:
+async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> None:
     country_id = int(call.data.split(":")[1])
     uid = call.from_user.id
+    bid = bot_info.db_id
 
-    country = await db.get_country(country_id)
+    country = await db.get_country(bid, country_id)
     if not country or country["stock"] <= 0:
         await call.answer("❌ Аккаунты этой страны закончились!", show_alert=True)
         return
@@ -185,9 +215,9 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot) -> None:
     price = float(country["price"])
 
     # 1. Atomically deduct balance BEFORE reserving/checking accounts
-    deducted = await db.deduct_balance_atomic(uid, price)
+    deducted = await db.deduct_balance_atomic(bid, uid, price)
     if not deducted:
-        u = await db.get_or_create_user(uid, call.from_user.username)
+        u = await db.get_or_create_user(bid, uid, call.from_user.username)
         await call.answer("❌ Недостаточно средств на балансе!", show_alert=True)
         await smart_edit(
             call,
@@ -209,7 +239,7 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot) -> None:
     chosen = None
     dead_count = 0
     while True:
-        acc = await db.reserve_next_account(country_id)
+        acc = await db.reserve_next_account(bid, country_id)
         if not acc:
             break
         sess_path, json_path = materialize_account_files(acc)
@@ -228,7 +258,7 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot) -> None:
     if dead_count > 0:
         try:
             await bot.send_message(
-                ADMIN_ID,
+                bot_info.owner_id,
                 f"⚠️ При покупке в категории {country['flag']} {country['name']} "
                 f"отсеяно невалидных сессий: {dead_count} шт.",
             )
@@ -236,8 +266,7 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot) -> None:
             pass
 
     if not chosen:
-        # Refund balance cleanly
-        await db.add_balance(uid, price)
+        await db.add_balance(bid, uid, price)
         await smart_edit(
             call,
             "😔 <b>К сожалению, живые аккаунты этой страны закончились.</b>\n\n"
@@ -246,7 +275,7 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot) -> None:
         )
         return
 
-    await db.mark_account_sold(chosen["id"], uid, price)
+    await db.mark_account_sold(bid, chosen["id"], uid, price)
 
     twofa_line = (
         f"🔐 <b>Облачный пароль (2FA):</b> <code>{chosen['twofa_password']}</code>\n"
@@ -265,10 +294,25 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot) -> None:
     )
     await smart_edit(call, success_text, order_actions_kb(chosen["id"], session_closed=False))
 
+    # Review prompt (only if this bot has reviews_url configured!)
+    reqs = await db.get_requisites(bid)
+    if reqs["reviews_url"] and call.message:
+        try:
+            await call.message.answer(
+                f"💬 <b>Понравилась покупка?</b>\n\n"
+                f"Оставьте короткий отзыв в комментариях под постом и укажите юзернейм бота: "
+                f"<code>@{bot_info.username}</code> — это очень поможет магазину!",
+                reply_markup=review_prompt_kb(reqs["reviews_url"]),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    # Notify this bot's owner about the purchase
     try:
         uname = f"@{call.from_user.username}" if call.from_user.username else f"ID {uid}"
         await bot.send_message(
-            ADMIN_ID,
+            bot_info.owner_id,
             f"🛒 <b>Новая покупка!</b>\n\n"
             f"👤 Покупатель: {uname} (<code>{uid}</code>)\n"
             f"🌍 Страна: {country['flag']} {country['name']}\n"
@@ -284,14 +328,16 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot) -> None:
 
 
 @router.callback_query(F.data == "my_orders")
-async def cb_my_orders(call: CallbackQuery) -> None:
+async def cb_my_orders(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
-    orders = await db.get_user_orders(call.from_user.id, limit=10)
+    orders_photo = await db.get_bot_setting(bot_info.db_id, "photo_orders", "")
+    orders = await db.get_user_orders(bot_info.db_id, call.from_user.id, limit=10)
     if not orders:
         await smart_edit(
             call,
             "📦 <b>Мои покупки</b>\n\nУ вас пока нет покупок.",
             back_to_main_kb(),
+            photo=orders_photo or None,
         )
         return
 
@@ -302,14 +348,15 @@ async def cb_my_orders(call: CallbackQuery) -> None:
         "🔒 — бот вышел с аккаунта\n\n"
         "Выберите заказ:",
         my_orders_kb(orders),
+        photo=orders_photo or None,
     )
 
 
 @router.callback_query(F.data.startswith("order_view:"))
-async def cb_order_view(call: CallbackQuery) -> None:
+async def cb_order_view(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
     acc_id = int(call.data.split(":")[1])
-    acc = await db.get_account_by_id(acc_id)
+    acc = await db.get_account_by_id(bot_info.db_id, acc_id)
     if not acc or acc["buyer_id"] != call.from_user.id:
         await call.answer("❌ Заказ не найден.", show_alert=True)
         return
@@ -333,9 +380,9 @@ async def cb_order_view(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("order_code:"))
-async def cb_order_code(call: CallbackQuery) -> None:
+async def cb_order_code(call: CallbackQuery, bot_info: BotInfo) -> None:
     acc_id = int(call.data.split(":")[1])
-    acc = await db.get_account_by_id(acc_id)
+    acc = await db.get_account_by_id(bot_info.db_id, acc_id)
     if not acc or acc["buyer_id"] != call.from_user.id:
         await call.answer("❌ Заказ не найден.", show_alert=True)
         return
@@ -379,9 +426,9 @@ async def cb_order_code(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("order_session:"))
-async def cb_order_session(call: CallbackQuery) -> None:
+async def cb_order_session(call: CallbackQuery, bot_info: BotInfo) -> None:
     acc_id = int(call.data.split(":")[1])
-    acc = await db.get_account_by_id(acc_id)
+    acc = await db.get_account_by_id(bot_info.db_id, acc_id)
     if not acc or acc["buyer_id"] != call.from_user.id:
         await call.answer("❌ Заказ не найден.", show_alert=True)
         return
@@ -416,10 +463,10 @@ async def cb_order_session(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("order_logout_ask:"))
-async def cb_order_logout_ask(call: CallbackQuery) -> None:
+async def cb_order_logout_ask(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
     acc_id = int(call.data.split(":")[1])
-    acc = await db.get_account_by_id(acc_id)
+    acc = await db.get_account_by_id(bot_info.db_id, acc_id)
     if not acc or acc["buyer_id"] != call.from_user.id:
         await call.answer("❌ Заказ не найден.", show_alert=True)
         return
@@ -438,9 +485,9 @@ async def cb_order_logout_ask(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("order_logout_confirm:"))
-async def cb_order_logout_confirm(call: CallbackQuery) -> None:
+async def cb_order_logout_confirm(call: CallbackQuery, bot_info: BotInfo) -> None:
     acc_id = int(call.data.split(":")[1])
-    acc = await db.get_account_by_id(acc_id)
+    acc = await db.get_account_by_id(bot_info.db_id, acc_id)
     if not acc or acc["buyer_id"] != call.from_user.id:
         await call.answer("❌ Заказ не найден.", show_alert=True)
         return

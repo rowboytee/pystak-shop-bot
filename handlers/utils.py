@@ -10,8 +10,8 @@ from database import db
 logger = logging.getLogger(__name__)
 
 
-async def check_user_subscription(bot: Bot, user_id: int) -> bool:
-    channels = await db.get_channels()
+async def check_user_subscription(bot: Bot, bot_db_id: int, user_id: int) -> bool:
+    channels = await db.get_channels_for_bot(bot_db_id)
     if not channels:
         return True
     for ch in channels:

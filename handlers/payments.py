@@ -3,7 +3,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
-from config import ADMIN_ID, MIN_DEPOSIT
+from bot_manager import BotInfo
+from config import MIN_DEPOSIT
 from database import db
 from handlers.utils import smart_edit
 from keyboards import (
@@ -23,19 +24,20 @@ class DepositStates(StatesGroup):
 
 
 @router.callback_query(F.data == "deposit")
-async def cb_deposit(call: CallbackQuery, state: FSMContext) -> None:
+async def cb_deposit(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
     await state.clear()
     await call.answer()
+    dep_photo = await db.get_bot_setting(bot_info.db_id, "photo_deposit", "")
     text = (
         f"💰 <b>Пополнение баланса</b>\n\n"
         f"Минимальная сумма: <b>{MIN_DEPOSIT:g} ₽</b>\n"
         f"Выберите сумму пополнения:"
     )
-    await smart_edit(call, text, deposit_amounts_kb(MIN_DEPOSIT))
+    await smart_edit(call, text, deposit_amounts_kb(MIN_DEPOSIT), photo=dep_photo or None)
 
 
 @router.callback_query(F.data.startswith("dep_amt:"))
-async def cb_deposit_amount(call: CallbackQuery, state: FSMContext) -> None:
+async def cb_deposit_amount(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
     val = call.data.split(":")[1]
     if val == "custom":
         await call.answer()
@@ -54,7 +56,7 @@ async def cb_deposit_amount(call: CallbackQuery, state: FSMContext) -> None:
 
     await call.answer()
     await state.update_data(amount=amount)
-    reqs = await db.get_requisites()
+    reqs = await db.get_requisites(bot_info.db_id)
     has_crypto = bool(reqs["crypto_wallet"])
     await smart_edit(
         call,
@@ -66,7 +68,7 @@ async def cb_deposit_amount(call: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.message(DepositStates.waiting_amount)
-async def msg_custom_amount(message: Message, state: FSMContext) -> None:
+async def msg_custom_amount(message: Message, state: FSMContext, bot_info: BotInfo) -> None:
     raw = (message.text or "").replace(" ", "").replace(",", ".")
     try:
         amount = round(float(raw), 2)
@@ -80,7 +82,7 @@ async def msg_custom_amount(message: Message, state: FSMContext) -> None:
 
     await state.set_state(None)
     await state.update_data(amount=amount)
-    reqs = await db.get_requisites()
+    reqs = await db.get_requisites(bot_info.db_id)
     has_crypto = bool(reqs["crypto_wallet"])
     await message.answer(
         f"💳 <b>Пополнение баланса</b>\n\n"
@@ -92,18 +94,18 @@ async def msg_custom_amount(message: Message, state: FSMContext) -> None:
 
 
 @router.callback_query(F.data.startswith("pay_method:"))
-async def cb_pay_method(call: CallbackQuery, state: FSMContext) -> None:
+async def cb_pay_method(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
     method = call.data.split(":")[1]
     data = await state.get_data()
     amount = data.get("amount")
     if not amount:
         await call.answer("❌ Сначала выберите сумму пополнения.", show_alert=True)
-        await cb_deposit(call, state)
+        await cb_deposit(call, state, bot_info)
         return
 
     await call.answer()
     await state.update_data(method=method)
-    reqs = await db.get_requisites()
+    reqs = await db.get_requisites(bot_info.db_id)
 
     if method == "sbp":
         text = (
@@ -150,7 +152,9 @@ async def cb_send_receipt(call: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.message(DepositStates.waiting_receipt)
-async def msg_receipt_photo(message: Message, state: FSMContext, bot: Bot) -> None:
+async def msg_receipt_photo(
+    message: Message, state: FSMContext, bot: Bot, bot_info: BotInfo
+) -> None:
     file_id = None
     if message.photo:
         file_id = message.photo[-1].file_id
@@ -167,12 +171,14 @@ async def msg_receipt_photo(message: Message, state: FSMContext, bot: Bot) -> No
     await state.clear()
 
     if amount < MIN_DEPOSIT:
-        await message.answer("❌ Сумма не найдена. Начните пополнение заново.", reply_markup=back_to_main_kb())
+        await message.answer(
+            "❌ Сумма не найдена. Начните пополнение заново.", reply_markup=back_to_main_kb()
+        )
         return
 
     uid = message.from_user.id  # type: ignore[union-attr]
-    await db.get_or_create_user(uid, message.from_user.username)  # type: ignore[union-attr]
-    dep_id = await db.create_deposit(uid, amount, method)
+    await db.get_or_create_user(bot_info.db_id, uid, message.from_user.username)  # type: ignore[union-attr]
+    dep_id = await db.create_deposit(bot_info.db_id, uid, amount, method)
 
     uname = (
         f"@{message.from_user.username}"
@@ -188,10 +194,12 @@ async def msg_receipt_photo(message: Message, state: FSMContext, bot: Bot) -> No
         f"<i>Проверьте поступление и выберите действие:</i>"
     )
 
+    # Send deposit receipt to THIS bot's owner (partner checks their own bot's payments!)
+    target_admin_id = bot_info.owner_id
     try:
         if message.photo:
             await bot.send_photo(
-                ADMIN_ID,
+                target_admin_id,
                 photo=file_id,
                 caption=admin_caption,
                 reply_markup=admin_deposit_review_kb(dep_id),
@@ -199,7 +207,7 @@ async def msg_receipt_photo(message: Message, state: FSMContext, bot: Bot) -> No
             )
         else:
             await bot.send_document(
-                ADMIN_ID,
+                target_admin_id,
                 document=file_id,
                 caption=admin_caption,
                 reply_markup=admin_deposit_review_kb(dep_id),
@@ -207,7 +215,7 @@ async def msg_receipt_photo(message: Message, state: FSMContext, bot: Bot) -> No
             )
     except Exception as e:
         await message.answer(
-            f"❌ Не удалось отправить заявку администратору ({e}). Свяжитесь с поддержкой.",
+            f"❌ Не удалось отправить заявку администратору ({e}). Попробуйте позже.",
             reply_markup=back_to_main_kb(),
         )
         return

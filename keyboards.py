@@ -7,17 +7,28 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from config import PRIVACY_URL, REVIEWS_URL, SUPPORT_USERNAME, TERMS_URL
+from config import PRIVACY_URL, TERMS_URL
+from database import PHOTO_SLIDES
 
 
-def admin_reply_kb() -> ReplyKeyboardMarkup:
+def admin_reply_kb(is_super_admin: bool = True) -> ReplyKeyboardMarkup:
+    if is_super_admin:
+        return ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text="📦 Товары и страны"), KeyboardButton(text="➕ Загрузить аккаунт")],
+                [KeyboardButton(text="🤝 Партнёрские боты"), KeyboardButton(text="🖼 Картинки")],
+                [KeyboardButton(text="💳 Настройки и реквизиты"), KeyboardButton(text="👥 Пользователи")],
+                [KeyboardButton(text="📣 Рассылка"), KeyboardButton(text="📊 Статистика")],
+                [KeyboardButton(text="📢 Каналы подписки"), KeyboardButton(text="🌐 VPN / Прокси")],
+            ],
+            resize_keyboard=True,
+        )
+    # Урезанная админка для партнёра (без управления юзерами и каналов подписки)
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📦 Товары и страны"), KeyboardButton(text="➕ Загрузить аккаунт")],
-            [KeyboardButton(text="🌐 VPN / Прокси"), KeyboardButton(text="💳 Реквизиты оплаты")],
-            [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="📣 Рассылка")],
-            [KeyboardButton(text="📊 Статистика"), KeyboardButton(text="📢 Каналы подписки")],
-            [KeyboardButton(text="🖼 ID фото")],
+            [KeyboardButton(text="💳 Настройки и реквизиты"), KeyboardButton(text="🖼 Картинки")],
+            [KeyboardButton(text="📣 Рассылка"), KeyboardButton(text="📊 Статистика")],
         ],
         resize_keyboard=True,
     )
@@ -29,7 +40,11 @@ def welcome_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def main_menu_kb() -> InlineKeyboardMarkup:
+def main_menu_kb(
+    support_username: str = "",
+    reviews_url: str = "",
+    is_main: bool = True,
+) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(text="🛒 Купить аккаунт", callback_data="shop"),
@@ -40,23 +55,31 @@ def main_menu_kb() -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="deposit"),
     )
     links_row = []
-    if REVIEWS_URL:
-        links_row.append(InlineKeyboardButton(text="💬 Отзывы", url=REVIEWS_URL))
-    if SUPPORT_USERNAME:
+    if reviews_url:
+        links_row.append(InlineKeyboardButton(text="💬 Отзывы", url=reviews_url))
+    if support_username:
+        clean_sup = support_username.lstrip("@")
         links_row.append(
-            InlineKeyboardButton(text="❓ Помощь", url=f"https://t.me/{SUPPORT_USERNAME}")
+            InlineKeyboardButton(text="❓ Помощь", url=f"https://t.me/{clean_sup}")
         )
     if links_row:
         kb.row(*links_row)
 
-    legal_row = []
-    if TERMS_URL:
-        legal_row.append(InlineKeyboardButton(text="📜 Соглашение", url=TERMS_URL))
-    if PRIVACY_URL:
-        legal_row.append(InlineKeyboardButton(text="🔒 Конфиденциальность", url=PRIVACY_URL))
-    if legal_row:
-        kb.row(*legal_row)
+    if is_main:
+        legal_row = []
+        if TERMS_URL:
+            legal_row.append(InlineKeyboardButton(text="📜 Соглашение", url=TERMS_URL))
+        if PRIVACY_URL:
+            legal_row.append(InlineKeyboardButton(text="🔒 Конфиденциальность", url=PRIVACY_URL))
+        if legal_row:
+            kb.row(*legal_row)
 
+    return kb.as_markup()
+
+
+def review_prompt_kb(reviews_url: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="💬 Оставить отзыв", url=reviews_url))
     return kb.as_markup()
 
 
@@ -243,7 +266,7 @@ def admin_deposit_review_kb(deposit_id: int) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-# ---------------- ADMIN ----------------
+# ---------------- ADMIN: STOCK & COUNTRIES ----------------
 
 
 def admin_stock_menu_kb() -> InlineKeyboardMarkup:
@@ -335,13 +358,51 @@ def admin_finish_upload_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+# ---------------- ADMIN: REQUISITES & LINKS ----------------
+
+
 def admin_requisites_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="🏦 Изменить банк СБП", callback_data="adm_req:sbp_bank"))
     kb.row(InlineKeyboardButton(text="📞 Изменить номер СБП", callback_data="adm_req:sbp_phone"))
     kb.row(InlineKeyboardButton(text="👤 Изменить получателя", callback_data="adm_req:sbp_receiver"))
     kb.row(InlineKeyboardButton(text="💎 Изменить криптокошелёк", callback_data="adm_req:crypto_wallet"))
+    kb.row(InlineKeyboardButton(text="❓ Изменить @поддержку", callback_data="adm_req:support_username"))
+    kb.row(InlineKeyboardButton(text="💬 Изменить ссылку на отзывы", callback_data="adm_req:reviews_url"))
     return kb.as_markup()
+
+
+# ---------------- ADMIN: PICTURES (6 SLIDES) ----------------
+
+
+def admin_photos_kb(photos: dict[str, str]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for key, label in PHOTO_SLIDES.items():
+        badge = "✅" if photos.get(key) else "❌"
+        kb.row(InlineKeyboardButton(text=f"{badge} {label}", callback_data=f"adm_photo:{key}"))
+    return kb.as_markup()
+
+
+def admin_photo_slide_kb(slide_key: str, has_photo: bool) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="📤 Загрузить / заменить фото",
+            callback_data=f"adm_photo_set:{slide_key}",
+        )
+    )
+    if has_photo:
+        kb.row(
+            InlineKeyboardButton(
+                text="🗑 Удалить фото",
+                callback_data=f"adm_photo_del:{slide_key}",
+            )
+        )
+    kb.row(InlineKeyboardButton(text="⬅️ К списку картинок", callback_data="adm_photos_menu"))
+    return kb.as_markup()
+
+
+# ---------------- ADMIN: USERS ----------------
 
 
 def admin_users_menu_kb() -> InlineKeyboardMarkup:
@@ -352,17 +413,132 @@ def admin_users_menu_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+# ---------------- SUPER-ADMIN: CHANNELS (PER-BOT) ----------------
+
+
 def admin_channels_menu_kb(channels: list[dict[str, Any]]) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for ch in channels:
         kb.row(
             InlineKeyboardButton(
-                text=f"❌ Удалить: {ch['channel_name']}",
-                callback_data=f"adm_del_ch:{ch['channel_id']}",
+                text=f"⚙️ {ch['channel_name']}",
+                callback_data=f"adm_ch_cfg:{ch['channel_id']}",
             )
         )
     kb.row(InlineKeyboardButton(text="➕ Добавить канал", callback_data="adm_add_ch"))
     return kb.as_markup()
+
+
+def admin_channel_bots_kb(
+    channel_id: int, bots: list[dict[str, Any]], enabled_bot_ids: set[int]
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for b in bots:
+        bid = int(b["id"])
+        icon = "✅" if bid in enabled_bot_ids else "⬜"
+        uname = f" (@{b['username']})" if b.get("username") else ""
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{icon} {b['name']}{uname}",
+                callback_data=f"adm_ch_toggle:{channel_id}:{bid}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(
+            text="🗑 Удалить канал полностью",
+            callback_data=f"adm_del_ch:{channel_id}",
+        )
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ К списку каналов", callback_data="adm_ch_list"))
+    return kb.as_markup()
+
+
+# ---------------- SUPER-ADMIN: PARTNER BOTS ----------------
+
+
+def admin_partners_menu_kb(partners: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="➕ Добавить партнёрского бота", callback_data="adm_partner_add"))
+    for p in partners:
+        icon = "🟢" if p["is_active"] else "⏸"
+        uname = f" (@{p['username']})" if p.get("username") else ""
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{icon} {p['name']}{uname} — {p['partner_percent']:g}%",
+                callback_data=f"adm_partner_view:{p['id']}",
+            )
+        )
+    return kb.as_markup()
+
+
+def admin_partner_manage_kb(bot_id: int, is_active: bool) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="💸 Сбросить долг (Оплачено)",
+            callback_data=f"adm_partner_paid:{bot_id}",
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(
+            text="✏️ Изменить % партнёра",
+            callback_data=f"adm_partner_pct:{bot_id}",
+        )
+    )
+    toggle_text = "⏸ Приостановить бота" if is_active else "▶️ Включить бота"
+    kb.row(
+        InlineKeyboardButton(
+            text=toggle_text,
+            callback_data=f"adm_partner_toggle:{bot_id}",
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(
+            text="🗑 Удалить бота",
+            callback_data=f"adm_partner_del_ask:{bot_id}",
+        )
+    )
+    kb.row(InlineKeyboardButton(text="⬅️ К списку ботов", callback_data="adm_partners_menu"))
+    return kb.as_markup()
+
+
+def admin_partner_del_confirm_kb(bot_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="✅ Да, удалить бота и его данные",
+            callback_data=f"adm_partner_del_yes:{bot_id}",
+        )
+    )
+    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data=f"adm_partner_view:{bot_id}"))
+    return kb.as_markup()
+
+
+# ---------------- SUPER-ADMIN: MULTI-BOT BROADCAST ----------------
+
+
+def admin_broadcast_bots_kb(
+    bots: list[dict[str, Any]], selected_ids: set[int]
+) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for b in bots:
+        bid = int(b["id"])
+        icon = "✅" if bid in selected_ids else "⬜"
+        uname = f" (@{b['username']})" if b.get("username") else ""
+        kb.row(
+            InlineKeyboardButton(
+                text=f"{icon} {b['name']}{uname}",
+                callback_data=f"adm_bc_toggle:{bid}",
+            )
+        )
+    kb.row(
+        InlineKeyboardButton(text="✅ Выбрать все", callback_data="adm_bc_all"),
+        InlineKeyboardButton(text="➡️ Далее", callback_data="adm_bc_next"),
+    )
+    return kb.as_markup()
+
+
+# ---------------- SUPER-ADMIN: VPN ----------------
 
 
 def admin_vpn_menu_kb() -> InlineKeyboardMarkup:
