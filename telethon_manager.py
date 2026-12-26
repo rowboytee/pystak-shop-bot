@@ -11,6 +11,8 @@ from typing import Any, Optional
 
 from telethon import TelegramClient
 from telethon.errors import (
+    AuthKeyDuplicatedError,
+    AuthKeyUnregisteredError,
     FloodWaitError,
     PasswordHashInvalidError,
     PhoneCodeExpiredError,
@@ -18,6 +20,9 @@ from telethon.errors import (
     PhoneNumberBannedError,
     PhoneNumberInvalidError,
     SessionPasswordNeededError,
+    SessionRevokedError,
+    UserDeactivatedBanError,
+    UserDeactivatedError,
 )
 
 from config import SESSIONS_DIR, TG_API_HASH, TG_API_ID
@@ -27,99 +32,68 @@ logger = logging.getLogger(__name__)
 
 CODE_REGEX = re.compile(r"(?:code|код)[^0-9]{0,20}(\d{5,6})|\b(\d{5})\b", re.IGNORECASE)
 
-# Официальные открытые клиенты Telegram с реалистичными и согласованными профилями устройств.
-# Критично для антифрода: профиль генерируется ОДИН раз и сохраняется в .json рядом с .session,
-# чтобы при каждом подключении auth_key использовал одни и те же api_id/device/sdk/app_version!
-OFFICIAL_DEVICE_PROFILES: list[dict[str, Any]] = [
-    # --- iPhone (Telegram iOS) ---
+# ВАЖНО ДЛЯ АНТИФРОДА TELEGRAM:
+# НЕЛЬЗЯ использовать мобильные официальные api_id=6 (Android) и api_id=8 (iOS) в Telethon —
+# Telegram требует для них мобильную аттестацию (SafetyNet/AppAttest) и при входе с Telethon
+# моментально кикает ВСЕ сессии на аккаунте!
+# Безопасные профили для Telethon:
+# 1) Персональный TG_API_ID/TG_API_HASH из my.telegram.org (если задан в переменных окружения)
+# 2) Официальный Telegram Desktop (api_id=2040) с правильным lang_pack="tdesktop" и реальным устройством.
+SAFE_DESKTOP_PROFILES: list[dict[str, Any]] = [
     {
-        "label": "iPhone 15 Pro",
-        "app_id": 8,
-        "app_hash": "7245de8e747a0d6fbe11f7cc14fcc0bb",
-        "device": "iPhone 15 Pro",
-        "sdk": "17.6.1",
-        "app_version": "11.1",
-        "lang_code": "ru",
-        "system_lang_code": "ru-RU",
-    },
-    {
-        "label": "iPhone 14 Pro",
-        "app_id": 8,
-        "app_hash": "7245de8e747a0d6fbe11f7cc14fcc0bb",
-        "device": "iPhone 14 Pro",
-        "sdk": "17.5.1",
-        "app_version": "11.0.2",
-        "lang_code": "ru",
-        "system_lang_code": "ru-RU",
-    },
-    {
-        "label": "iPhone 15",
-        "app_id": 8,
-        "app_hash": "7245de8e747a0d6fbe11f7cc14fcc0bb",
-        "device": "iPhone 15",
-        "sdk": "18.0.1",
-        "app_version": "11.2",
-        "lang_code": "ru",
-        "system_lang_code": "ru-RU",
-    },
-    # --- MacBook (Telegram macOS) ---
-    {
-        "label": "MacBook Pro",
-        "app_id": 2834,
-        "app_hash": "68875f756c9b437a8b916ca3de215815",
-        "device": "MacBook Pro",
-        "sdk": "macOS 14.6.1",
-        "app_version": "10.15.2",
-        "lang_code": "ru",
-        "system_lang_code": "ru-RU",
-    },
-    {
-        "label": "MacBook Air",
-        "app_id": 2834,
-        "app_hash": "68875f756c9b437a8b916ca3de215815",
-        "device": "MacBook Air",
-        "sdk": "macOS 14.5",
-        "app_version": "10.14.4",
-        "lang_code": "ru",
-        "system_lang_code": "ru-RU",
-    },
-    # --- MacBook Desktop (Telegram Desktop) ---
-    {
-        "label": "MacBook Pro (Desktop)",
+        "label": "MacBook Pro (Telegram Desktop)",
         "app_id": 2040,
         "app_hash": "b18441a1ff607e10a989891a5462e627",
         "device": "MacBook Pro",
         "sdk": "macOS 14.6.1",
+        "app_version": "5.6.3 x64",
+        "lang_code": "ru",
+        "system_lang_code": "ru-RU",
+        "lang_pack": "tdesktop",
+    },
+    {
+        "label": "MacBook Air (Telegram Desktop)",
+        "app_id": 2040,
+        "app_hash": "b18441a1ff607e10a989891a5462e627",
+        "device": "MacBook Air",
+        "sdk": "macOS 14.5",
         "app_version": "5.5.5 x64",
         "lang_code": "ru",
         "system_lang_code": "ru-RU",
-    },
-    # --- Android (Telegram Android) ---
-    {
-        "label": "Samsung Galaxy S23 Ultra",
-        "app_id": 6,
-        "app_hash": "eb06d4abfb49dc3eeb1aeb98ae0f581e",
-        "device": "Samsung SM-S918B",
-        "sdk": "SDK 34",
-        "app_version": "11.1.0",
-        "lang_code": "ru",
-        "system_lang_code": "ru-RU",
+        "lang_pack": "tdesktop",
     },
     {
-        "label": "Google Pixel 8 Pro",
-        "app_id": 6,
-        "app_hash": "eb06d4abfb49dc3eeb1aeb98ae0f581e",
-        "device": "Google Pixel 8 Pro",
-        "sdk": "SDK 34",
-        "app_version": "11.1.2",
+        "label": "Desktop PC (Telegram Desktop)",
+        "app_id": 2040,
+        "app_hash": "b18441a1ff607e10a989891a5462e627",
+        "device": "Desktop",
+        "sdk": "Windows 11",
+        "app_version": "5.6.3 x64",
         "lang_code": "ru",
         "system_lang_code": "ru-RU",
+        "lang_pack": "tdesktop",
     },
 ]
 
+# Ошибки, при которых сессия ТОЧНО мертва (а не временный сбой сети/прокси)
+DEFINITELY_DEAD_ERRORS = (
+    AuthKeyUnregisteredError,
+    AuthKeyDuplicatedError,
+    SessionRevokedError,
+    UserDeactivatedError,
+    UserDeactivatedBanError,
+)
 
-def _pick_random_device_profile() -> dict[str, Any]:
-    return dict(random.choice(OFFICIAL_DEVICE_PROFILES))
+
+def _pick_safe_profile() -> dict[str, Any]:
+    profile = dict(random.choice(SAFE_DESKTOP_PROFILES))
+    # Если владелец задал свои TG_API_ID / TG_API_HASH от my.telegram.org — используем их (самый безопасный вариант!)
+    if TG_API_ID and TG_API_HASH:
+        profile["app_id"] = int(TG_API_ID)
+        profile["app_hash"] = str(TG_API_HASH)
+        profile["lang_pack"] = ""
+        profile["label"] = f"{profile['device']} (Personal API)"
+    return profile
 
 
 def _load_json_meta(json_path: str) -> dict[str, Any]:
@@ -139,25 +113,25 @@ def _load_json_meta(json_path: str) -> dict[str, Any]:
 
 def ensure_session_meta(session_path: str, json_path: str = "") -> tuple[dict[str, Any], str]:
     """Ensures every .session has a persistent .json device fingerprint so parameters NEVER
-    mutate between connections (prevents Telegram antifraud session kickouts)."""
+    mutate between connections. Preserves original .json untouched if present."""
     target_json = Path(json_path) if json_path else Path(session_path).with_suffix(".json")
     meta = _load_json_meta(str(target_json))
 
+    # Если родной .json уже содержит app_id/app_hash/device — НЕ трогаем его!
     if meta.get("app_id") and meta.get("app_hash") and meta.get("device"):
         return meta, str(target_json)
 
-    # Create or fill missing fields with one consistent official profile
-    profile = _pick_random_device_profile()
+    profile = _pick_safe_profile()
     merged = {
-        "app_id": int(meta.get("app_id") or meta.get("api_id") or TG_API_ID or profile["app_id"]),
-        "app_hash": str(meta.get("app_hash") or meta.get("api_hash") or TG_API_HASH or profile["app_hash"]),
+        "app_id": int(meta.get("app_id") or meta.get("api_id") or profile["app_id"]),
+        "app_hash": str(meta.get("app_hash") or meta.get("api_hash") or profile["app_hash"]),
         "device": str(meta.get("device") or profile["device"]),
         "sdk": str(meta.get("sdk") or profile["sdk"]),
         "app_version": str(meta.get("app_version") or profile["app_version"]),
         "lang_code": str(meta.get("lang_code") or profile["lang_code"]),
         "system_lang_code": str(meta.get("system_lang_code") or profile["system_lang_code"]),
+        "lang_pack": str(meta.get("lang_pack", profile.get("lang_pack", ""))),
     }
-    # Preserve any extra keys (like twoFA, phone, etc.)
     for k, v in meta.items():
         if k not in merged:
             merged[k] = v
@@ -201,12 +175,24 @@ def _build_client(
         "retry_delay": 1,
         "timeout": 15,
         "use_ipv6": False,
-        "receive_updates": False,  # Не флудим update-запросами при коротких подключениях
+        "receive_updates": False,
     }
     if proxy_tuple:
         kwargs["proxy"] = proxy_tuple
 
-    return TelegramClient(session_str, api_id, api_hash, **kwargs)
+    client = TelegramClient(session_str, api_id, api_hash, **kwargs)
+
+    # Критично: выставляем правильный lang_pack в InitConnectionRequest для Telegram Desktop (2040)
+    lang_pack = str(meta.get("lang_pack") or "")
+    if not lang_pack and api_id == 2040:
+        lang_pack = "tdesktop"
+    if lang_pack and hasattr(client, "_init_request"):
+        try:
+            client._init_request.lang_pack = lang_pack
+        except Exception:
+            pass
+
+    return client
 
 
 def _is_network_error(exc: Exception) -> bool:
@@ -244,7 +230,7 @@ def safe_delete_session_files(session_path: str, json_path: str = "") -> None:
 
 def materialize_account_files(acc: dict[str, Any]) -> tuple[str, str]:
     """Ensures .session and .json files exist locally on disk by restoring them from DB blobs
-    if the container filesystem was wiped (e.g. Render / Koyeb restart)."""
+    if the container filesystem was wiped (e.g. Railway / Render restart)."""
     sess_path = str(acc.get("session_path") or "")
     json_path = str(acc.get("json_path") or "")
     sess_bytes = acc.get("session_data")
@@ -296,24 +282,28 @@ class TelethonManager:
 
     async def validate_session(
         self, session_path: str, json_path: str = ""
-    ) -> tuple[bool, str, str]:
-        """Checks whether a .session file is alive and authorized using VPN round-robin.
-        Returns (is_valid, phone, error_message)."""
+    ) -> tuple[bool, str, str, bool]:
+        """Checks whether a .session file is alive and authorized.
+        Returns (is_valid, phone, error_message, is_definitely_dead).
+        is_definitely_dead is True ONLY if Telegram confirmed the session is revoked/banned,
+        NEVER on temporary network/proxy errors!"""
         if not Path(session_path).exists():
-            return False, "", "Файл сессии не найден на диске"
+            return False, "", "Файл сессии не найден на диске", True
 
         meta, _ = ensure_session_meta(session_path, json_path)
 
-        async def _op(proxy_tuple: Optional[tuple]) -> tuple[bool, str, str]:
+        async def _op(proxy_tuple: Optional[tuple]) -> tuple[bool, str, str, bool]:
             client: Optional[TelegramClient] = None
             try:
                 client = _build_client(session_path, meta, proxy_tuple)
                 await asyncio.wait_for(client.connect(), timeout=15)
                 if not await client.is_user_authorized():
-                    return False, "", "Сессия не авторизована (вылетела или удалена)"
+                    return False, "", "Сессия не авторизована (вылетела или удалена)", True
                 me = await client.get_me()
                 phone = f"+{me.phone}" if me and me.phone else "Не указан"
-                return True, phone, ""
+                return True, phone, "", False
+            except DEFINITELY_DEAD_ERRORS as e:
+                return False, "", f"Сессия отозвана/забанена: {e}", True
             finally:
                 if client is not None:
                     try:
@@ -325,8 +315,9 @@ class TelethonManager:
             try:
                 return await vpn_manager.run_with_rotation(_op, _is_network_error)
             except Exception as e:
-                logger.warning("Ошибка проверки сессии %s: %s", session_path, e)
-                return False, "", str(e)
+                logger.warning("Временная ошибка проверки сессии %s: %s", session_path, e)
+                # Не помечаем как мёртвую при ошибке сети/таймауте!
+                return False, "", str(e), False
 
     async def get_login_codes(
         self, session_path: str, json_path: str = "", limit: int = 8
@@ -424,8 +415,7 @@ class TelethonManager:
     async def start_phone_login(
         self, admin_id: int, phone: str, country_id: int
     ) -> tuple[bool, str, str, str]:
-        """Starts login on one persistent VPN tunnel + one official device profile.
-        Returns (ok, phone_or_error, device_label, vpn_name)."""
+        """Starts login on one persistent VPN/proxy tunnel + safe Desktop/Personal API profile."""
         await self.cancel_login(admin_id)
 
         clean_phone = re.sub(r"[^\d+]", "", phone.strip())
@@ -436,7 +426,7 @@ class TelethonManager:
         session_file = SESSIONS_DIR / f"acc_{uid_hex}.session"
         json_file = SESSIONS_DIR / f"acc_{uid_hex}.json"
 
-        profile = _pick_random_device_profile()
+        profile = _pick_safe_profile()
         device_label = str(profile.pop("label", profile["device"]))
         json_file.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -444,7 +434,7 @@ class TelethonManager:
         tunnel: Optional[XrayTunnel] = None
         try:
             proxy_tuple, srv, tunnel = await vpn_manager.start_persistent_tunnel()
-            vpn_name = srv["name"] if srv else "Прямое подключение"
+            vpn_name = srv["name"] if srv else "Прямое подключение (сервер)"
 
             client = _build_client(str(session_file), profile, proxy_tuple)
             await asyncio.wait_for(client.connect(), timeout=15)
@@ -478,7 +468,6 @@ class TelethonManager:
     async def submit_login_code(
         self, admin_id: int, code: str
     ) -> dict[str, Any]:
-        """Returns dict with keys: status ('ok'|'need_password'|'retry'|'error'), ..."""
         pending = self._pending_logins.get(admin_id)
         if not pending:
             return {"status": "error", "error": "Сессия входа не найдена. Начните заново."}
@@ -493,8 +482,7 @@ class TelethonManager:
                 code=clean_code,
                 phone_code_hash=pending.phone_code_hash,
             )
-            # Небольшая естественная пауза, один лёгкий get_me() и аккуратный disconnect
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.6)
             me = await pending.client.get_me()
             phone = f"+{me.phone}" if me and me.phone else pending.phone
             return await self._finish_login(admin_id, pending, phone, twofa_password="")
@@ -521,10 +509,9 @@ class TelethonManager:
 
         try:
             await pending.client.sign_in(password=password)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.6)
             me = await pending.client.get_me()
             phone = f"+{me.phone}" if me and me.phone else pending.phone
-            # Save twoFA in json metadata as well
             meta = _load_json_meta(pending.json_path)
             meta["twoFA"] = password
             Path(pending.json_path).write_text(

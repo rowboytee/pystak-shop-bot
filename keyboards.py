@@ -112,9 +112,14 @@ def shop_countries_kb(countries: list[dict[str, Any]]) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for c in countries:
         price_str = f"{c['price']:g}"
+        stock = int(c["stock"])
+        if stock > 0:
+            label = f"{c['flag']} {c['name']} — {price_str} ₽ ({stock} шт.)"
+        else:
+            label = f"{c['flag']} {c['name']} — {price_str} ₽ (Нет в наличии)"
         kb.row(
             InlineKeyboardButton(
-                text=f"{c['flag']} {c['name']} — {price_str} ₽ ({c['stock']} шт.)",
+                text=label,
                 callback_data=f"country:{c['id']}",
             )
         )
@@ -275,6 +280,7 @@ def admin_stock_menu_kb() -> InlineKeyboardMarkup:
     kb.row(InlineKeyboardButton(text="🌍 Список стран / цены / удаление", callback_data="adm_list_countries"))
     kb.row(InlineKeyboardButton(text="📤 Загрузить аккаунты", callback_data="adm_add_acc_menu"))
     kb.row(InlineKeyboardButton(text="🔍 Проверить валидность всех акков", callback_data="adm_check_all"))
+    kb.row(InlineKeyboardButton(text="🧹 Очистить весь склад", callback_data="adm_clear_all_ask"))
     return kb.as_markup()
 
 
@@ -305,10 +311,39 @@ def admin_country_manage_kb(country_id: int) -> InlineKeyboardMarkup:
     )
     kb.row(
         InlineKeyboardButton(
+            text="🧹 Очистить аккаунты страны", callback_data=f"adm_clear_country_ask:{country_id}"
+        )
+    )
+    kb.row(
+        InlineKeyboardButton(
             text="🗑 Удалить страну", callback_data=f"adm_del_country_ask:{country_id}"
         )
     )
     kb.row(InlineKeyboardButton(text="⬅️ К списку стран", callback_data="adm_list_countries"))
+    return kb.as_markup()
+
+
+def admin_clear_country_confirm_kb(country_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="✅ Да, очистить аккаунты страны",
+            callback_data=f"adm_clear_country_yes:{country_id}",
+        )
+    )
+    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data=f"adm_manage_country:{country_id}"))
+    return kb.as_markup()
+
+
+def admin_clear_all_confirm_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="✅ Да, очистить весь склад",
+            callback_data="adm_clear_all_yes",
+        )
+    )
+    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data="adm_stock_menu"))
     return kb.as_markup()
 
 
@@ -342,7 +377,7 @@ def admin_add_acc_method_kb(country_id: int) -> InlineKeyboardMarkup:
             callback_data=f"adm_login_phone:{country_id}",
         )
     )
-    kb.row(InlineKeyboardButton(text="⬅️ Назад", callback_data="adm_stock_menu"))
+    kb.row(InlineKeyboardButton(text="⏭ Пропустить (добавить акки позже)", callback_data="adm_stock_menu"))
     return kb.as_markup()
 
 

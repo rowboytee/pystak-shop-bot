@@ -22,6 +22,8 @@ from keyboards import (
     admin_cancel_kb,
     admin_channel_bots_kb,
     admin_channels_menu_kb,
+    admin_clear_all_confirm_kb,
+    admin_clear_country_confirm_kb,
     admin_countries_kb,
     admin_country_delete_confirm_kb,
     admin_country_manage_kb,
@@ -436,6 +438,67 @@ async def cb_del_country_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_admi
     await smart_edit(call, "✅ Страна и её файлы удалены.", admin_stock_menu_kb())
 
 
+@router.callback_query(F.data.startswith("adm_clear_country_ask:"))
+async def cb_clear_country_ask(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
+    if not is_bot_admin:
+        return
+    await call.answer()
+    cid = int(call.data.split(":")[1])
+    c = await db.get_country(bot_info.db_id, cid)
+    if not c:
+        return
+    await smart_edit(
+        call,
+        f"🧹 Очистить все непроданные аккаунты в стране {c['flag']} <b>{c['name']}</b>?\n"
+        f"<i>Сама страна останется в каталоге со статусом «Нет в наличии».</i>",
+        admin_clear_country_confirm_kb(cid),
+    )
+
+
+@router.callback_query(F.data.startswith("adm_clear_country_yes:"))
+async def cb_clear_country_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
+    if not is_bot_admin:
+        return
+    cid = int(call.data.split(":")[1])
+    removed = await db.clear_country_accounts(bot_info.db_id, cid)
+    for a in removed:
+        safe_delete_session_files(a["session_path"], a["json_path"])
+    await call.answer(f"🧹 Очищено: {len(removed)}")
+    await smart_edit(
+        call,
+        f"✅ Очищено аккаунтов: <b>{len(removed)}</b>. Страна осталась в списке (Нет в наличии).",
+        admin_country_manage_kb(cid),
+    )
+
+
+@router.callback_query(F.data == "adm_clear_all_ask")
+async def cb_clear_all_ask(call: CallbackQuery, is_bot_admin: bool) -> None:
+    if not is_bot_admin:
+        return
+    await call.answer()
+    await smart_edit(
+        call,
+        "🧹 Вы уверены, что хотите очистить <b>все непроданные аккаунты</b> на складе?\n"
+        "<i>Все страны останутся в каталоге со статусом «Нет в наличии».</i>",
+        admin_clear_all_confirm_kb(),
+    )
+
+
+@router.callback_query(F.data == "adm_clear_all_yes")
+async def cb_clear_all_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
+    if not is_bot_admin:
+        return
+    removed = await db.clear_all_available_accounts(bot_info.db_id)
+    for a in removed:
+        safe_delete_session_files(a["session_path"], a["json_path"])
+    await call.answer(f"🧹 Очищено: {len(removed)}")
+    await smart_edit(
+        call,
+        f"✅ Весь склад очищен! Удалено аккаунтов: <b>{len(removed)}</b>.",
+        admin_stock_menu_kb(),
+    )
+
+
 # ---------------- ADD ACCOUNTS (FILE UPLOAD OR PHONE+CODE+2FA) ----------------
 
 
@@ -534,7 +597,7 @@ async def _import_single_session(
 
     json_path_str = str(dst_json) if dst_json else ""
     _, ensured_json_path = ensure_session_meta(str(dst_session), json_path_str)
-    is_valid, phone, err = await tg_manager.validate_session(str(dst_session), ensured_json_path)
+    is_valid, phone, err, _ = await tg_manager.validate_session(str(dst_session), ensured_json_path)
     if not is_valid:
         safe_delete_session_files(str(dst_session), ensured_json_path)
         return False, err
@@ -818,19 +881,23 @@ async def cb_check_all(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: boo
 
     alive = 0
     dead = 0
+    net_err = 0
     for acc in accounts:
         sess_path, json_path = materialize_account_files(acc)
-        is_valid, _, _ = await tg_manager.validate_session(sess_path, json_path)
+        is_valid, _, _, is_dead = await tg_manager.validate_session(sess_path, json_path)
         if is_valid:
             alive += 1
-        else:
+        elif is_dead:
             dead += 1
             await db.set_account_status(acc["id"], "invalid")
             safe_delete_session_files(sess_path, json_path)
+        else:
+            net_err += 1
 
+    extra = f"\n⚠️ Пропущено из-за ошибки сети (НЕ удалены): <b>{net_err}</b>" if net_err else ""
     await smart_edit(
         call,
-        f"✅ <b>Проверка завершена!</b>\n\n🟢 Живых: <b>{alive}</b>\n🔴 Удалено невалидных: <b>{dead}</b>",
+        f"✅ <b>Проверка завершена!</b>\n\n🟢 Живых: <b>{alive}</b>\n🔴 Удалено невалидных: <b>{dead}</b>{extra}",
         admin_stock_menu_kb(),
     )
 

@@ -847,6 +847,30 @@ class Database:
     async def set_account_status(self, account_id: int, status: str) -> None:
         await self._execute("UPDATE accounts SET status = ? WHERE id = ?", (status, account_id))
 
+    async def clear_country_accounts(self, bot_id: int, country_id: int) -> list[dict[str, Any]]:
+        """Deletes all available/reserved/invalid accounts in a country (keeps sold history & country)."""
+        rows = await self._fetchall(
+            "SELECT session_path, json_path FROM accounts WHERE bot_id = ? AND country_id = ? AND status != 'sold'",
+            (bot_id, country_id),
+        )
+        await self._execute(
+            "DELETE FROM accounts WHERE bot_id = ? AND country_id = ? AND status != 'sold'",
+            (bot_id, country_id),
+        )
+        return rows
+
+    async def clear_all_available_accounts(self, bot_id: int) -> list[dict[str, Any]]:
+        """Deletes all unsold accounts across all countries of this bot."""
+        rows = await self._fetchall(
+            "SELECT session_path, json_path FROM accounts WHERE bot_id = ? AND status != 'sold'",
+            (bot_id,),
+        )
+        await self._execute(
+            "DELETE FROM accounts WHERE bot_id = ? AND status != 'sold'",
+            (bot_id,),
+        )
+        return rows
+
     async def mark_session_closed(self, account_id: int) -> None:
         await self._execute(
             "UPDATE accounts SET session_closed = 1, session_data = NULL, json_data = '' WHERE id = ?",

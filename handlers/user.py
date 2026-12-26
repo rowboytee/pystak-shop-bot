@@ -158,12 +158,12 @@ async def cb_profile(call: CallbackQuery, bot_info: BotInfo) -> None:
 async def cb_shop(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
     shop_photo = await db.get_bot_setting(bot_info.db_id, "photo_shop", "")
-    countries = await db.list_countries(bot_info.db_id, only_in_stock=True)
+    countries = await db.list_countries(bot_info.db_id, only_in_stock=False)
     if not countries:
         await smart_edit(
             call,
-            "😔 <b>Сейчас нет доступных аккаунтов в наличии.</b>\n\n"
-            "Загляните чуть позже — мы регулярно пополняем склад!",
+            "😔 <b>Каталог стран пока пуст.</b>\n\n"
+            "Загляните чуть позже — мы скоро добавим товары!",
             back_to_main_kb(),
             photo=shop_photo or None,
         )
@@ -171,7 +171,7 @@ async def cb_shop(call: CallbackQuery, bot_info: BotInfo) -> None:
 
     await smart_edit(
         call,
-        "🛒 <b>Выберите страну</b>\n\nВ списке показаны только страны в наличии:",
+        "🛒 <b>Выберите страну:</b>",
         shop_countries_kb(countries),
         photo=shop_photo or None,
     )
@@ -179,16 +179,19 @@ async def cb_shop(call: CallbackQuery, bot_info: BotInfo) -> None:
 
 @router.callback_query(F.data.startswith("country:"))
 async def cb_country_detail(call: CallbackQuery, bot_info: BotInfo) -> None:
-    await call.answer()
     country_id = int(call.data.split(":")[1])
     country = await db.get_country(bot_info.db_id, country_id)
-    if not country or country["stock"] <= 0:
-        await smart_edit(
-            call,
-            "❌ Аккаунты этой страны сейчас закончились.",
-            back_to_main_kb(),
+    if not country:
+        await call.answer("❌ Страна не найдена.", show_alert=True)
+        return
+    if int(country["stock"]) <= 0:
+        await call.answer(
+            f"😔 {country['flag']} {country['name']} — сейчас нет в наличии. Загляните позже!",
+            show_alert=True,
         )
         return
+
+    await call.answer()
 
     u = await db.get_or_create_user(bot_info.db_id, call.from_user.id, call.from_user.username)
     text = (
@@ -243,17 +246,22 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> No
         if not acc:
             break
         sess_path, json_path = materialize_account_files(acc)
-        is_valid, live_phone, err = await tg_manager.validate_session(sess_path, json_path)
+        is_valid, live_phone, err, is_dead = await tg_manager.validate_session(sess_path, json_path)
         if is_valid:
             if live_phone and live_phone != "Не указан":
                 acc["phone"] = live_phone
             chosen = acc
             break
-        else:
+        elif is_dead:
             dead_count += 1
             await db.set_account_status(acc["id"], "invalid")
             safe_delete_session_files(sess_path, json_path)
             logger.warning("Невалидный акк #%s (%s) пропущен: %s", acc["id"], acc["phone"], err)
+        else:
+            # Временная ошибка сети/прокси — возвращаем акк в available и не удаляем!
+            await db.set_account_status(acc["id"], "available")
+            logger.warning("Временная ошибка при проверке #%s: %s", acc["id"], err)
+            break
 
     if dead_count > 0:
         try:
