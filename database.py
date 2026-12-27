@@ -181,6 +181,7 @@ class Database:
                     sold_price DOUBLE PRECISION DEFAULT NULL,
                     sold_at TIMESTAMP DEFAULT NULL,
                     session_closed INTEGER DEFAULT 0,
+                    last_checked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -233,8 +234,12 @@ class Database:
             for stmt in [
                 "ALTER TABLE countries ADD COLUMN IF NOT EXISTS bot_id INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS bot_id INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
                 "ALTER TABLE deposits ADD COLUMN IF NOT EXISTS bot_id INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE countries DROP CONSTRAINT IF EXISTS countries_name_key",
+                "ALTER TABLE accounts DROP CONSTRAINT IF EXISTS accounts_buyer_id_fkey",
+                "ALTER TABLE deposits DROP CONSTRAINT IF EXISTS deposits_user_id_fkey",
+                "UPDATE accounts SET status = 'available' WHERE status = 'reserved'",
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_countries_bot_name ON countries (bot_id, name)",
                 "CREATE INDEX IF NOT EXISTS idx_accounts_bot_country_status ON accounts (bot_id, country_id, status)",
                 "CREATE INDEX IF NOT EXISTS idx_accounts_bot_buyer ON accounts (bot_id, buyer_id, sold_at DESC)",
@@ -300,6 +305,7 @@ class Database:
                     sold_price REAL DEFAULT NULL,
                     sold_at TIMESTAMP DEFAULT NULL,
                     session_closed INTEGER DEFAULT 0,
+                    last_checked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     FOREIGN KEY (country_id) REFERENCES countries (id) ON DELETE CASCADE
                 );
@@ -356,12 +362,14 @@ class Database:
                 ("accounts", ("bot_id", "INTEGER NOT NULL DEFAULT 1")),
                 ("accounts", ("session_data", "BLOB DEFAULT NULL")),
                 ("accounts", ("json_data", "TEXT DEFAULT ''")),
+                ("accounts", ("last_checked_at", "TIMESTAMP DEFAULT NULL")),
                 ("deposits", ("bot_id", "INTEGER NOT NULL DEFAULT 1")),
             ]:
                 cur = await conn.execute(f"PRAGMA table_info({table})")
                 cols = {r["name"] for r in await cur.fetchall()}
                 if col_def[0] not in cols:
                     await conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_def[0]} {col_def[1]}")
+            await conn.execute("UPDATE accounts SET status = 'available' WHERE status = 'reserved'")
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_accounts_bot_country_status ON accounts (bot_id, country_id, status)"
             )
@@ -762,8 +770,8 @@ class Database:
             row = await self._fetchone(
                 """
                 INSERT INTO accounts
-                    (bot_id, country_id, phone, twofa_password, session_path, json_path, session_data, json_data, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'available')
+                    (bot_id, country_id, phone, twofa_password, session_path, json_path, session_data, json_data, status, last_checked_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'available', CURRENT_TIMESTAMP)
                 RETURNING id
                 """,
                 params,
@@ -774,13 +782,46 @@ class Database:
             cur = await conn.execute(
                 """
                 INSERT INTO accounts
-                    (bot_id, country_id, phone, twofa_password, session_path, json_path, session_data, json_data, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'available')
+                    (bot_id, country_id, phone, twofa_password, session_path, json_path, session_data, json_data, status, last_checked_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'available', CURRENT_TIMESTAMP)
                 """,
                 params,
             )
             await conn.commit()
             return int(cur.lastrowid)
+
+    async def sync_account_session_from_disk(
+        self, account_id: int, session_path: str, json_path: str = "", touch_checked: bool = True
+    ) -> None:
+        """Persists updated Telethon .session SQLite bytes back to DB so salts/seq_no never go stale."""
+        if not session_path or not Path(session_path).exists():
+            return
+        try:
+            s_bytes = Path(session_path).read_bytes()
+        except Exception:
+            return
+        j_text = ""
+        if json_path and Path(json_path).exists():
+            try:
+                j_text = Path(json_path).read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                pass
+        if touch_checked:
+            if j_text:
+                await self._execute(
+                    "UPDATE accounts SET session_data = ?, json_data = ?, last_checked_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (s_bytes, j_text, account_id),
+                )
+            else:
+                await self._execute(
+                    "UPDATE accounts SET session_data = ?, last_checked_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (s_bytes, account_id),
+                )
+        else:
+            await self._execute(
+                "UPDATE accounts SET session_data = ? WHERE id = ?",
+                (s_bytes, account_id),
+            )
 
     async def reserve_next_account(self, bot_id: int, country_id: int) -> Optional[dict[str, Any]]:
         if self.is_pg:

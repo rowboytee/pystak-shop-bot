@@ -1,4 +1,7 @@
+import logging
+
 from aiogram import Bot, F, Router
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
@@ -13,8 +16,10 @@ from keyboards import (
     confirm_paid_kb,
     deposit_amounts_kb,
     payment_methods_kb,
+    user_cancel_kb,
 )
 
+logger = logging.getLogger(__name__)
 router = Router(name="payments")
 
 
@@ -23,7 +28,7 @@ class DepositStates(StatesGroup):
     waiting_receipt = State()
 
 
-@router.callback_query(F.data == "deposit")
+@router.callback_query(F.data == "deposit", StateFilter("*"))
 async def cb_deposit(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
     await state.clear()
     await call.answer()
@@ -36,7 +41,7 @@ async def cb_deposit(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) 
     await smart_edit(call, text, deposit_amounts_kb(MIN_DEPOSIT), photo=dep_photo or None)
 
 
-@router.callback_query(F.data.startswith("dep_amt:"))
+@router.callback_query(F.data.startswith("dep_amt:"), StateFilter("*"))
 async def cb_deposit_amount(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
     val = call.data.split(":")[1]
     if val == "custom":
@@ -45,7 +50,7 @@ async def cb_deposit_amount(call: CallbackQuery, state: FSMContext, bot_info: Bo
         await smart_edit(
             call,
             f"📝 Введите сумму пополнения в рублях (от <b>{MIN_DEPOSIT:g} ₽</b>):",
-            back_to_main_kb(),
+            user_cancel_kb("deposit"),
         )
         return
 
@@ -55,6 +60,7 @@ async def cb_deposit_amount(call: CallbackQuery, state: FSMContext, bot_info: Bo
         return
 
     await call.answer()
+    await state.set_state(None)
     await state.update_data(amount=amount)
     reqs = await db.get_requisites(bot_info.db_id)
     has_crypto = bool(reqs["crypto_wallet"])
@@ -73,11 +79,17 @@ async def msg_custom_amount(message: Message, state: FSMContext, bot_info: BotIn
     try:
         amount = round(float(raw), 2)
     except ValueError:
-        await message.answer("❌ Введите корректное число (например, 150):")
+        await message.answer(
+            "❌ Введите корректное число (например, 150):",
+            reply_markup=user_cancel_kb("deposit"),
+        )
         return
 
     if amount < MIN_DEPOSIT:
-        await message.answer(f"❌ Минимальная сумма пополнения — {MIN_DEPOSIT:g} ₽. Введите снова:")
+        await message.answer(
+            f"❌ Минимальная сумма пополнения — {MIN_DEPOSIT:g} ₽. Введите снова:",
+            reply_markup=user_cancel_kb("deposit"),
+        )
         return
 
     await state.set_state(None)
@@ -93,7 +105,7 @@ async def msg_custom_amount(message: Message, state: FSMContext, bot_info: BotIn
     )
 
 
-@router.callback_query(F.data.startswith("pay_method:"))
+@router.callback_query(F.data.startswith("pay_method:"), StateFilter("*"))
 async def cb_pay_method(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
     method = call.data.split(":")[1]
     data = await state.get_data()
@@ -133,7 +145,7 @@ async def cb_pay_method(call: CallbackQuery, state: FSMContext, bot_info: BotInf
     await smart_edit(call, text, confirm_paid_kb())
 
 
-@router.callback_query(F.data == "dep_send_receipt")
+@router.callback_query(F.data == "dep_send_receipt", StateFilter("*"))
 async def cb_send_receipt(call: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     amount = data.get("amount")
@@ -146,8 +158,8 @@ async def cb_send_receipt(call: CallbackQuery, state: FSMContext) -> None:
     await smart_edit(
         call,
         f"📸 <b>Отправьте скриншот чека об оплате {amount:g} ₽</b>\n\n"
-        f"Пришлите фото прямо в этот чат:",
-        back_to_main_kb(),
+        f"Пришлите фото или файл чека прямо в этот чат:",
+        user_cancel_kb("deposit"),
     )
 
 
@@ -156,13 +168,21 @@ async def msg_receipt_photo(
     message: Message, state: FSMContext, bot: Bot, bot_info: BotInfo
 ) -> None:
     file_id = None
+    is_photo = False
     if message.photo:
         file_id = message.photo[-1].file_id
-    elif message.document and (message.document.mime_type or "").startswith("image/"):
-        file_id = message.document.file_id
+        is_photo = True
+    elif message.document:
+        mime = (message.document.mime_type or "").lower()
+        fname = (message.document.file_name or "").lower()
+        if mime.startswith("image/") or mime == "application/pdf" or fname.endswith((".jpg", ".jpeg", ".png", ".webp", ".pdf")):
+            file_id = message.document.file_id
 
     if not file_id:
-        await message.answer("❌ Пожалуйста, отправьте именно изображение (скриншот чека).")
+        await message.answer(
+            "❌ Пожалуйста, отправьте именно изображение (скриншот или PDF чека), либо нажмите «Отмена»:",
+            reply_markup=user_cancel_kb("deposit"),
+        )
         return
 
     data = await state.get_data()
@@ -177,8 +197,16 @@ async def msg_receipt_photo(
         return
 
     uid = message.from_user.id  # type: ignore[union-attr]
-    await db.get_or_create_user(bot_info.db_id, uid, message.from_user.username)  # type: ignore[union-attr]
-    dep_id = await db.create_deposit(bot_info.db_id, uid, amount, method)
+    try:
+        await db.get_or_create_user(bot_info.db_id, uid, message.from_user.username)  # type: ignore[union-attr]
+        dep_id = await db.create_deposit(bot_info.db_id, uid, amount, method)
+    except Exception as e:
+        logger.exception("Ошибка создания депозита: %s", e)
+        await message.answer(
+            "❌ Произошла техническая ошибка при создании заявки. Попробуйте ещё раз.",
+            reply_markup=back_to_main_kb(),
+        )
+        return
 
     uname = (
         f"@{message.from_user.username}"
@@ -194,10 +222,9 @@ async def msg_receipt_photo(
         f"<i>Проверьте поступление и выберите действие:</i>"
     )
 
-    # Send deposit receipt to THIS bot's owner (partner checks their own bot's payments!)
     target_admin_id = bot_info.owner_id
     try:
-        if message.photo:
+        if is_photo:
             await bot.send_photo(
                 target_admin_id,
                 photo=file_id,
@@ -214,8 +241,9 @@ async def msg_receipt_photo(
                 parse_mode="HTML",
             )
     except Exception as e:
+        logger.exception("Не удалось отправить чек админу %s: %s", target_admin_id, e)
         await message.answer(
-            f"❌ Не удалось отправить заявку администратору ({e}). Попробуйте позже.",
+            f"❌ Не удалось доставить чек администратору (админ ещё не запустил бота). Попробуйте позже.",
             reply_markup=back_to_main_kb(),
         )
         return

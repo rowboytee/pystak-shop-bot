@@ -10,6 +10,20 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import PRIVACY_URL, TERMS_URL
 from database import PHOTO_SLIDES
 
+ADMIN_MENU_BUTTON_TEXTS = {
+    "📦 Товары и страны",
+    "➕ Загрузить аккаунт",
+    "🤝 Партнёрские боты",
+    "🖼 Картинки",
+    "💳 Настройки и реквизиты",
+    "💳 Реквизиты оплаты",
+    "👥 Пользователи",
+    "📣 Рассылка",
+    "📊 Статистика",
+    "📢 Каналы подписки",
+    "🌐 VPN / Прокси",
+}
+
 
 def admin_reply_kb(is_super_admin: bool = True) -> ReplyKeyboardMarkup:
     if is_super_admin:
@@ -23,7 +37,6 @@ def admin_reply_kb(is_super_admin: bool = True) -> ReplyKeyboardMarkup:
             ],
             resize_keyboard=True,
         )
-    # Урезанная админка для партнёра (без управления юзерами и каналов подписки)
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📦 Товары и страны"), KeyboardButton(text="➕ Загрузить аккаунт")],
@@ -86,6 +99,12 @@ def review_prompt_kb(reviews_url: str) -> InlineKeyboardMarkup:
 def back_to_main_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text="⬅️ Главное меню", callback_data="main_menu")
+    return kb.as_markup()
+
+
+def user_cancel_kb(back_cb: str = "deposit") -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data=back_cb))
     return kb.as_markup()
 
 
@@ -251,7 +270,7 @@ def payment_methods_kb(has_crypto: bool) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="💎 TON", callback_data="pay_method:ton"),
             InlineKeyboardButton(text="💵 USDT", callback_data="pay_method:usdt"),
         )
-    kb.row(InlineKeyboardButton(text="⬅️ Изменить сумму", callback_data="deposit"))
+    kb.row(InlineKeyboardButton(text="❌ Отмена / Изменить сумму", callback_data="deposit"))
     return kb.as_markup()
 
 
@@ -381,6 +400,34 @@ def admin_add_acc_method_kb(country_id: int) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
+def login_code_keypad_kb(back_cb: str = "adm_stock_menu") -> InlineKeyboardMarkup:
+    """Inline numeric keypad so the 5-digit Telegram login code is NEVER sent as a chat message
+    (prevents Telegram anti-phishing scanner from revoking code & kicking sessions)."""
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(text="1", callback_data="lkp:1"),
+        InlineKeyboardButton(text="2", callback_data="lkp:2"),
+        InlineKeyboardButton(text="3", callback_data="lkp:3"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="4", callback_data="lkp:4"),
+        InlineKeyboardButton(text="5", callback_data="lkp:5"),
+        InlineKeyboardButton(text="6", callback_data="lkp:6"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="7", callback_data="lkp:7"),
+        InlineKeyboardButton(text="8", callback_data="lkp:8"),
+        InlineKeyboardButton(text="9", callback_data="lkp:9"),
+    )
+    kb.row(
+        InlineKeyboardButton(text="⌫ Стереть", callback_data="lkp:bs"),
+        InlineKeyboardButton(text="0", callback_data="lkp:0"),
+        InlineKeyboardButton(text="✅ Войти", callback_data="lkp:ok"),
+    )
+    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data=back_cb))
+    return kb.as_markup()
+
+
 def admin_cancel_kb(back_cb: str = "adm_stock_menu") -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data=back_cb))
@@ -390,6 +437,7 @@ def admin_cancel_kb(back_cb: str = "adm_stock_menu") -> InlineKeyboardMarkup:
 def admin_finish_upload_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="✅ Завершить загрузку", callback_data="adm_finish_upload"))
+    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data="adm_finish_upload"))
     return kb.as_markup()
 
 
@@ -570,17 +618,19 @@ def admin_broadcast_bots_kb(
         InlineKeyboardButton(text="✅ Выбрать все", callback_data="adm_bc_all"),
         InlineKeyboardButton(text="➡️ Далее", callback_data="adm_bc_next"),
     )
+    kb.row(InlineKeyboardButton(text="❌ Отмена", callback_data="adm_cancel_any"))
     return kb.as_markup()
 
 
-# ---------------- SUPER-ADMIN: VPN ----------------
+# ---------------- SUPER-ADMIN: VPN & API ----------------
 
 
 def admin_vpn_menu_kb() -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text="➕ Добавить ключи / подписку Happ", callback_data="adm_vpn_add"))
+    kb.row(InlineKeyboardButton(text="➕ Добавить прокси / подписку", callback_data="adm_vpn_add"))
     kb.row(InlineKeyboardButton(text="📋 Список серверов (удалить)", callback_data="adm_vpn_list"))
     kb.row(InlineKeyboardButton(text="🧪 Проверить и удалить мёртвые", callback_data="adm_vpn_check"))
+    kb.row(InlineKeyboardButton(text="🔑 Задать свой API ID / Hash", callback_data="adm_set_api"))
     kb.row(InlineKeyboardButton(text="🗑 Удалить все серверы", callback_data="adm_vpn_del_all_ask"))
     return kb.as_markup()
 

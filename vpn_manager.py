@@ -531,9 +531,18 @@ class VPNManager:
                 pass
 
     async def get_round_robin_servers(self) -> list[dict[str, Any]]:
-        """Returns VPN servers rotated so the server right after last used comes first."""
+        """Returns VPN servers rotated so the server right after last used comes first.
+        Automatically skips Xray-based servers if xray binary is not installed (e.g. Railway PaaS)."""
         async with self._rr_lock:
-            servers = await db.list_vpn_servers()
+            all_servers = await db.list_vpn_servers()
+            if not all_servers:
+                return []
+
+            has_xray = bool(_find_xray_binary())
+            servers = [
+                s for s in all_servers
+                if has_xray or str(s["protocol"]).lower() not in XRAY_SCHEMES
+            ]
             if not servers:
                 return []
 

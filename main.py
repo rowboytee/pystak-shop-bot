@@ -2,9 +2,7 @@ import asyncio
 import logging
 
 from aiohttp import web
-from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram import Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from bot_manager import bot_manager
@@ -51,13 +49,14 @@ async def main() -> None:
     dp.message.outer_middleware(AccessMiddleware())
     dp.callback_query.outer_middleware(AccessMiddleware())
 
+    # Порядок роутеров: nav_router ПЕРВЫМ (/start, /cancel, main_menu сбрасывают любое состояние!)
+    dp.include_router(user.nav_router)
     dp.include_router(admin.router)
     dp.include_router(payments.router)
     dp.include_router(user.router)
 
     bot_manager.attach_dispatcher(dp)
 
-    # Validate and register Main Bot in DB
     ok, tg_id, uname, err = await bot_manager.validate_token(BOT_TOKEN)
     if not ok:
         raise RuntimeError(f"Неверный BOT_TOKEN главного бота: {err}")

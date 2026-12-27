@@ -2,7 +2,7 @@ import logging
 from pathlib import Path
 
 from aiogram import Bot, F, Router
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
@@ -11,6 +11,7 @@ from config import REFERRAL_BONUS
 from database import db
 from handlers.utils import check_user_subscription, smart_edit
 from keyboards import (
+    ADMIN_MENU_BUTTON_TEXTS,
     admin_reply_kb,
     back_to_main_kb,
     country_buy_kb,
@@ -26,12 +27,17 @@ from keyboards import (
     welcome_kb,
 )
 from telethon_manager import (
+    is_account_recently_checked,
     materialize_account_files,
     safe_delete_session_files,
     tg_manager,
 )
 
 logger = logging.getLogger(__name__)
+
+# nav_router подключается ПЕРВЫМ в Dispatcher, чтобы /start и /cancel
+# гарантированно сбрасывали любое зависшее состояние (FSM / вход по коду)!
+nav_router = Router(name="navigation")
 router = Router(name="user")
 
 
@@ -44,7 +50,7 @@ async def _main_menu_markup(bot_info: BotInfo):
     )
 
 
-@router.message(CommandStart())
+@nav_router.message(CommandStart(), StateFilter("*"))
 async def cmd_start(
     message: Message,
     state: FSMContext,
@@ -57,6 +63,8 @@ async def cmd_start(
     user = message.from_user
     if not user:
         return
+    if is_bot_admin:
+        await tg_manager.cancel_login(user.id)
 
     referrer_id = None
     parts = (message.text or "").split()
@@ -98,7 +106,50 @@ async def cmd_start(
         )
 
 
-@router.callback_query(F.data == "check_subscription")
+@nav_router.message(Command("cancel"), StateFilter("*"))
+@nav_router.message(
+    F.text.func(lambda t: isinstance(t, str) and t.strip().lower() in {"отмена", "❌ отмена"}),
+    StateFilter("*"),
+)
+async def cmd_cancel_any(
+    message: Message,
+    state: FSMContext,
+    bot_info: BotInfo,
+    is_bot_admin: bool,
+    is_super_admin: bool,
+) -> None:
+    await state.clear()
+    if message.from_user and is_bot_admin:
+        await tg_manager.cancel_login(message.from_user.id)
+
+    if is_bot_admin:
+        await message.answer(
+            "❌ Действие отменено.",
+            reply_markup=admin_reply_kb(is_super_admin=is_super_admin),
+        )
+    else:
+        await message.answer(
+            "❌ Действие отменено.\n\n<b>📱 Главное меню:</b>",
+            reply_markup=await _main_menu_markup(bot_info),
+            parse_mode="HTML",
+        )
+
+
+@nav_router.callback_query(F.data == "main_menu", StateFilter("*"))
+async def cb_main_menu(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
+    await state.clear()
+    await tg_manager.cancel_login(call.from_user.id)
+    await call.answer()
+    menu_photo = await db.get_bot_setting(bot_info.db_id, "photo_menu", "")
+    await smart_edit(
+        call,
+        "<b>📱 Главное меню</b>\n\nВыберите действие:",
+        await _main_menu_markup(bot_info),
+        photo=menu_photo or None,
+    )
+
+
+@router.callback_query(F.data == "check_subscription", StateFilter("*"))
 async def cb_check_subscription(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> None:
     if await check_user_subscription(bot, bot_info.db_id, call.from_user.id):
         await call.answer("✅ Подписка подтверждена!")
@@ -113,21 +164,9 @@ async def cb_check_subscription(call: CallbackQuery, bot: Bot, bot_info: BotInfo
         await call.answer("❌ Вы подписались не на все каналы!", show_alert=True)
 
 
-@router.callback_query(F.data == "main_menu")
-async def cb_main_menu(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
+@router.callback_query(F.data == "profile", StateFilter("*"))
+async def cb_profile(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
     await state.clear()
-    await call.answer()
-    menu_photo = await db.get_bot_setting(bot_info.db_id, "photo_menu", "")
-    await smart_edit(
-        call,
-        "<b>📱 Главное меню</b>\n\nВыберите действие:",
-        await _main_menu_markup(bot_info),
-        photo=menu_photo or None,
-    )
-
-
-@router.callback_query(F.data == "profile")
-async def cb_profile(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
     uid = call.from_user.id
     u = await db.get_or_create_user(bot_info.db_id, uid, call.from_user.username)
@@ -154,8 +193,9 @@ async def cb_profile(call: CallbackQuery, bot_info: BotInfo) -> None:
 # ---------------- SHOP & PURCHASE ----------------
 
 
-@router.callback_query(F.data == "shop")
-async def cb_shop(call: CallbackQuery, bot_info: BotInfo) -> None:
+@router.callback_query(F.data == "shop", StateFilter("*"))
+async def cb_shop(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
+    await state.clear()
     await call.answer()
     shop_photo = await db.get_bot_setting(bot_info.db_id, "photo_shop", "")
     countries = await db.list_countries(bot_info.db_id, only_in_stock=False)
@@ -177,7 +217,7 @@ async def cb_shop(call: CallbackQuery, bot_info: BotInfo) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("country:"))
+@router.callback_query(F.data.startswith("country:"), StateFilter("*"))
 async def cb_country_detail(call: CallbackQuery, bot_info: BotInfo) -> None:
     country_id = int(call.data.split(":")[1])
     country = await db.get_country(bot_info.db_id, country_id)
@@ -192,7 +232,6 @@ async def cb_country_detail(call: CallbackQuery, bot_info: BotInfo) -> None:
         return
 
     await call.answer()
-
     u = await db.get_or_create_user(bot_info.db_id, call.from_user.id, call.from_user.username)
     text = (
         f"{country['flag']} <b>{country['name']}</b>\n\n"
@@ -204,7 +243,7 @@ async def cb_country_detail(call: CallbackQuery, bot_info: BotInfo) -> None:
     await smart_edit(call, text, country_buy_kb(country_id, country["price"]))
 
 
-@router.callback_query(F.data.startswith("buy:"))
+@router.callback_query(F.data.startswith("buy:"), StateFilter("*"))
 async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> None:
     country_id = int(call.data.split(":")[1])
     uid = call.from_user.id
@@ -231,59 +270,87 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> No
         )
         return
 
-    await call.answer("⏳ Проверяю и выдаю аккаунт...")
+    await call.answer("⏳ Выдаю аккаунт...")
     await smart_edit(
         call,
-        "🔄 <b>Проверяем валидность аккаунта перед выдачей...</b>\nПожалуйста, подождите.",
+        "🔄 <b>Подготавливаем аккаунт к выдаче...</b>\nПожалуйста, подождите пару секунд.",
         None,
     )
 
-    # 2. Pick and validate live account; skip dead ones automatically
-    chosen = None
-    dead_count = 0
-    while True:
-        acc = await db.reserve_next_account(bid, country_id)
-        if not acc:
-            break
-        sess_path, json_path = materialize_account_files(acc)
-        is_valid, live_phone, err, is_dead = await tg_manager.validate_session(sess_path, json_path)
-        if is_valid:
-            if live_phone and live_phone != "Не указан":
-                acc["phone"] = live_phone
-            chosen = acc
-            break
-        elif is_dead:
-            dead_count += 1
-            await db.set_account_status(acc["id"], "invalid")
-            safe_delete_session_files(sess_path, json_path)
-            logger.warning("Невалидный акк #%s (%s) пропущен: %s", acc["id"], acc["phone"], err)
-        else:
-            # Временная ошибка сети/прокси — возвращаем акк в available и не удаляем!
-            await db.set_account_status(acc["id"], "available")
-            logger.warning("Временная ошибка при проверке #%s: %s", acc["id"], err)
-            break
+    current_reserved_id: int | None = None
+    try:
+        chosen = None
+        dead_count = 0
+        while True:
+            acc = await db.reserve_next_account(bid, country_id)
+            if not acc:
+                break
+            current_reserved_id = int(acc["id"])
 
-    if dead_count > 0:
-        try:
-            await bot.send_message(
-                bot_info.owner_id,
-                f"⚠️ При покупке в категории {country['flag']} {country['name']} "
-                f"отсеяно невалидных сессий: {dead_count} шт.",
+            # Если аккаунт уже проверялся/добавлялся в последние 30 минут — НЕ дёргаем лишний раз сессию!
+            if is_account_recently_checked(acc, max_age_minutes=30):
+                chosen = acc
+                current_reserved_id = None
+                break
+
+            sess_path, json_path = materialize_account_files(acc)
+            is_valid, live_phone, err, is_dead = await tg_manager.validate_session(
+                sess_path, json_path, account_id=acc["id"]
             )
-        except Exception:
-            pass
+            if is_valid:
+                if live_phone and live_phone != "Не указан":
+                    acc["phone"] = live_phone
+                chosen = acc
+                current_reserved_id = None
+                break
+            elif is_dead:
+                dead_count += 1
+                await db.set_account_status(acc["id"], "invalid")
+                safe_delete_session_files(sess_path, json_path)
+                current_reserved_id = None
+                logger.warning("Невалидный акк #%s (%s) пропущен: %s", acc["id"], acc["phone"], err)
+            else:
+                await db.set_account_status(acc["id"], "available")
+                current_reserved_id = None
+                logger.warning("Временная ошибка сети при проверке #%s: %s", acc["id"], err)
+                break
 
-    if not chosen:
+        if dead_count > 0:
+            try:
+                await bot.send_message(
+                    bot_info.owner_id,
+                    f"⚠️ При покупке в категории {country['flag']} {country['name']} "
+                    f"отсеяно невалидных сессий: {dead_count} шт.",
+                )
+            except Exception:
+                pass
+
+        if not chosen:
+            await db.add_balance(bid, uid, price)
+            await smart_edit(
+                call,
+                "😔 <b>К сожалению, доступные аккаунты этой страны закончились (или временно недоступны).</b>\n\n"
+                f"Средства (<b>{price:g} ₽</b>) полностью возвращены на ваш баланс.",
+                back_to_main_kb(),
+            )
+            return
+
+        await db.mark_account_sold(bid, chosen["id"], uid, price)
+    except Exception as e:
+        logger.exception("Критическая ошибка при покупке аккаунта: %s", e)
+        if current_reserved_id is not None:
+            try:
+                await db.set_account_status(current_reserved_id, "available")
+            except Exception:
+                pass
         await db.add_balance(bid, uid, price)
         await smart_edit(
             call,
-            "😔 <b>К сожалению, живые аккаунты этой страны закончились.</b>\n\n"
-            f"Средства (<b>{price:g} ₽</b>) возвращены на ваш баланс.",
+            f"❌ <b>Произошла ошибка при выдаче аккаунта.</b>\n\n"
+            f"Средства (<b>{price:g} ₽</b>) автоматически возвращены на ваш баланс.",
             back_to_main_kb(),
         )
         return
-
-    await db.mark_account_sold(bid, chosen["id"], uid, price)
 
     twofa_line = (
         f"🔐 <b>Облачный пароль (2FA):</b> <code>{chosen['twofa_password']}</code>\n"
@@ -302,7 +369,6 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> No
     )
     await smart_edit(call, success_text, order_actions_kb(chosen["id"], session_closed=False))
 
-    # Review prompt (only if this bot has reviews_url configured!)
     reqs = await db.get_requisites(bid)
     if reqs["reviews_url"] and call.message:
         try:
@@ -316,7 +382,6 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> No
         except Exception:
             pass
 
-    # Notify this bot's owner about the purchase
     try:
         uname = f"@{call.from_user.username}" if call.from_user.username else f"ID {uid}"
         await bot.send_message(
@@ -335,8 +400,9 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> No
 # ---------------- ORDERS: CODES, SESSION DOWNLOAD, LOGOUT ----------------
 
 
-@router.callback_query(F.data == "my_orders")
-async def cb_my_orders(call: CallbackQuery, bot_info: BotInfo) -> None:
+@router.callback_query(F.data == "my_orders", StateFilter("*"))
+async def cb_my_orders(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
+    await state.clear()
     await call.answer()
     orders_photo = await db.get_bot_setting(bot_info.db_id, "photo_orders", "")
     orders = await db.get_user_orders(bot_info.db_id, call.from_user.id, limit=10)
@@ -360,7 +426,7 @@ async def cb_my_orders(call: CallbackQuery, bot_info: BotInfo) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("order_view:"))
+@router.callback_query(F.data.startswith("order_view:"), StateFilter("*"))
 async def cb_order_view(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
     acc_id = int(call.data.split(":")[1])
@@ -387,7 +453,7 @@ async def cb_order_view(call: CallbackQuery, bot_info: BotInfo) -> None:
     await smart_edit(call, text, order_actions_kb(acc_id, bool(acc["session_closed"])))
 
 
-@router.callback_query(F.data.startswith("order_code:"))
+@router.callback_query(F.data.startswith("order_code:"), StateFilter("*"))
 async def cb_order_code(call: CallbackQuery, bot_info: BotInfo) -> None:
     acc_id = int(call.data.split(":")[1])
     acc = await db.get_account_by_id(bot_info.db_id, acc_id)
@@ -400,7 +466,9 @@ async def cb_order_code(call: CallbackQuery, bot_info: BotInfo) -> None:
 
     await call.answer("🔍 Получаю коды из Telegram...")
     sess_path, json_path = materialize_account_files(acc)
-    ok, codes, err = await tg_manager.get_login_codes(sess_path, json_path)
+    ok, codes, err = await tg_manager.get_login_codes(
+        sess_path, json_path, account_id=acc_id
+    )
     twofa = acc["twofa_password"] or "не установлен"
 
     if not ok:
@@ -433,7 +501,7 @@ async def cb_order_code(call: CallbackQuery, bot_info: BotInfo) -> None:
     await smart_edit(call, text, order_code_kb(acc_id))
 
 
-@router.callback_query(F.data.startswith("order_session:"))
+@router.callback_query(F.data.startswith("order_session:"), StateFilter("*"))
 async def cb_order_session(call: CallbackQuery, bot_info: BotInfo) -> None:
     acc_id = int(call.data.split(":")[1])
     acc = await db.get_account_by_id(bot_info.db_id, acc_id)
@@ -470,7 +538,7 @@ async def cb_order_session(call: CallbackQuery, bot_info: BotInfo) -> None:
             )
 
 
-@router.callback_query(F.data.startswith("order_logout_ask:"))
+@router.callback_query(F.data.startswith("order_logout_ask:"), StateFilter("*"))
 async def cb_order_logout_ask(call: CallbackQuery, bot_info: BotInfo) -> None:
     await call.answer()
     acc_id = int(call.data.split(":")[1])
@@ -492,7 +560,7 @@ async def cb_order_logout_ask(call: CallbackQuery, bot_info: BotInfo) -> None:
     await smart_edit(call, text, order_logout_confirm_kb(acc_id))
 
 
-@router.callback_query(F.data.startswith("order_logout_confirm:"))
+@router.callback_query(F.data.startswith("order_logout_confirm:"), StateFilter("*"))
 async def cb_order_logout_confirm(call: CallbackQuery, bot_info: BotInfo) -> None:
     acc_id = int(call.data.split(":")[1])
     acc = await db.get_account_by_id(bot_info.db_id, acc_id)
@@ -515,3 +583,18 @@ async def cb_order_logout_confirm(call: CallbackQuery, bot_info: BotInfo) -> Non
         f"🗑 Сессия завершена и удалена с сервера.{note}"
     )
     await smart_edit(call, text, order_actions_kb(acc_id, session_closed=True))
+
+
+# Fallback для обычных сообщений пользователей вне состояний
+@router.message(
+    F.text.func(lambda t: isinstance(t, str) and t not in ADMIN_MENU_BUTTON_TEXTS)
+)
+async def msg_fallback_user(
+    message: Message, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if is_bot_admin:
+        return
+    await message.answer(
+        "Используйте меню ниже для навигации ⬇️",
+        reply_markup=await _main_menu_markup(bot_info),
+    )

@@ -7,13 +7,13 @@ import zipfile
 from pathlib import Path
 
 from aiogram import Bot, F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from bot_manager import BotInfo, bot_manager
-from config import DB_PATH, REFERRAL_BONUS, SESSIONS_DIR
+from config import DB_PATH, REFERRAL_BONUS, SESSIONS_DIR, TG_API_HASH, TG_API_ID
 from database import PHOTO_SLIDES, db
 from handlers.utils import smart_edit
 from keyboards import (
@@ -40,10 +40,12 @@ from keyboards import (
     admin_vpn_list_kb,
     admin_vpn_menu_kb,
     back_to_main_kb,
+    login_code_keypad_kb,
 )
 from telethon_manager import (
     ensure_session_meta,
     extract_twofa_from_json,
+    is_account_recently_checked,
     materialize_account_files,
     safe_delete_session_files,
     tg_manager,
@@ -88,11 +90,13 @@ class AdminStates(StatesGroup):
     user_ban_id = State()
     user_stats_id = State()
 
-    # Broadcast & channels & VPN
+    # Broadcast & channels & VPN & API
     broadcast_select_bots = State()
     broadcast_content = State()
     add_channel = State()
     add_vpn_keys = State()
+    set_api_id = State()
+    set_api_hash = State()
 
 
 def _format_bot_stats(title: str, s: dict, is_partner: bool = False) -> str:
@@ -121,10 +125,358 @@ def _format_bot_stats(title: str, s: dict, is_partner: bool = False) -> str:
     return "\n".join(lines)
 
 
-# ---------------- DEPOSIT APPROVAL / REJECTION (PER BOT OWNER) ----------------
+async def _requisites_text(bot_id: int) -> str:
+    r = await db.get_requisites(bot_id)
+    crypto = f"<code>{r['crypto_wallet']}</code>" if r["crypto_wallet"] else "<i>не указан (скрыто)</i>"
+    sup = f"@{r['support_username'].lstrip('@')}" if r["support_username"] else "<i>не указана (скрыто)</i>"
+    rev = r["reviews_url"] if r["reviews_url"] else "<i>не указана (скрыто)</i>"
+    return (
+        "💳 <b>Настройки и реквизиты бота</b>\n\n"
+        f"🏦 <b>Банк СБП:</b> {r['sbp_bank']}\n"
+        f"📞 <b>Номер СБП:</b> <code>{r['sbp_phone']}</code>\n"
+        f"👤 <b>Получатель:</b> {r['sbp_receiver']}\n"
+        f"💎 <b>Криптокошелёк:</b> {crypto}\n"
+        f"❓ <b>Поддержка:</b> {sup}\n"
+        f"💬 <b>Отзывы (пост/канал):</b> {rev}\n\n"
+        "<i>Если ссылка на отзывы указана, после каждой покупки бот будет просить покупателя оставить отзыв с @юзернеймом бота.</i>"
+    )
 
 
-@router.callback_query(F.data.startswith("dep_approve:"))
+async def _vpn_menu_text() -> str:
+    servers = await db.list_vpn_servers()
+    xray_ok = "✅ установлен" if _find_xray_binary() else "ℹ️ не установлен (работают socks5/http)"
+    c_id = TG_API_ID or await db.get_setting("custom_api_id", "")
+    api_status = f"✅ Свой API ID (<code>{c_id}</code>)" if c_id else "🖥 Telegram Desktop (2040)"
+    return (
+        "🌐 <b>Управление VPN / Прокси и API</b>\n\n"
+        f"📡 Загружено серверов: <b>{len(servers)}</b>\n"
+        f"⚙️ Движок Xray: {xray_ok}\n"
+        f"🔑 API для входа: {api_status}\n"
+        f"🔄 Ротация: <b>по кругу</b> (автоудаление после 3 сбоев)\n\n"
+        "Выберите действие:"
+    )
+
+
+async def _cleanup_admin_state(state: FSMContext, user_id: int) -> None:
+    data = await state.get_data()
+    for p in (data.get("pending_jsons") or {}).values():
+        safe_delete_session_files("", p)
+    await state.clear()
+    await tg_manager.cancel_login(user_id)
+
+
+# ==============================================================================
+# 1. ВЕРХНИЙ ПРИОРИТЕТ: ВСЕ КНОПКИ ПАНЕЛИ И ОТМЕНЫ (РАБОТАЮТ ИЗ ЛЮБОГО СОСТОЯНИЯ!)
+# ==============================================================================
+
+
+@router.callback_query(F.data == "adm_cancel_any", StateFilter("*"))
+async def cb_adm_cancel_any(call: CallbackQuery, state: FSMContext, is_bot_admin: bool) -> None:
+    if not is_bot_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer("❌ Действие отменено.")
+    await smart_edit(
+        call,
+        "❌ <b>Действие отменено.</b>\n\nВыберите нужный раздел на нижней панели:",
+        None,
+    )
+
+
+@router.message(F.text == "📦 Товары и страны", StateFilter("*"))
+async def msg_stock_menu(message: Message, state: FSMContext, is_bot_admin: bool) -> None:
+    if not is_bot_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    await message.answer(
+        "📦 <b>Управление товарами и странами</b>\n\nВыберите действие:",
+        reply_markup=admin_stock_menu_kb(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "adm_stock_menu", StateFilter("*"))
+async def cb_stock_menu(call: CallbackQuery, state: FSMContext, is_bot_admin: bool) -> None:
+    if not is_bot_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer()
+    await smart_edit(
+        call,
+        "📦 <b>Управление товарами и странами</b>\n\nВыберите действие:",
+        admin_stock_menu_kb(),
+    )
+
+
+@router.message(F.text == "➕ Загрузить аккаунт", StateFilter("*"))
+async def msg_add_acc_menu(
+    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    countries = await db.list_countries(bot_info.db_id, only_in_stock=False)
+    if not countries:
+        await message.answer(
+            "❌ Сначала добавьте хотя бы одну страну в разделе «📦 Товары и страны».",
+            reply_markup=admin_stock_menu_kb(),
+        )
+        return
+    await message.answer(
+        "📤 <b>Выберите страну, в которую загрузить аккаунты:</b>",
+        reply_markup=admin_countries_kb(countries, "adm_pick_method"),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "adm_add_acc_menu", StateFilter("*"))
+async def cb_add_acc_menu(
+    call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer()
+    countries = await db.list_countries(bot_info.db_id, only_in_stock=False)
+    if not countries:
+        await smart_edit(call, "❌ Сначала добавьте хотя бы одну страну.", admin_stock_menu_kb())
+        return
+    await smart_edit(
+        call,
+        "📤 <b>Выберите страну, в которую загрузить аккаунты:</b>",
+        admin_countries_kb(countries, "adm_pick_method"),
+    )
+
+
+@router.message(F.text == "🖼 Картинки", StateFilter("*"))
+async def msg_photos_menu(
+    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    photos = await db.get_bot_photos(bot_info.db_id)
+    await message.answer(
+        "🖼 <b>Картинки экранов (слайдов)</b>\n\n"
+        "✅ — картинка установлена\n"
+        "❌ — только текст\n\n"
+        "Выберите экран, чтобы загрузить или удалить фото:",
+        reply_markup=admin_photos_kb(photos),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "adm_photos_menu", StateFilter("*"))
+async def cb_photos_menu(
+    call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer()
+    photos = await db.get_bot_photos(bot_info.db_id)
+    await smart_edit(
+        call,
+        "🖼 <b>Картинки экранов (слайдов)</b>\n\nВыберите экран:",
+        admin_photos_kb(photos),
+    )
+
+
+@router.message(F.text.in_({"💳 Настройки и реквизиты", "💳 Реквизиты оплаты"}), StateFilter("*"))
+async def msg_requisites(
+    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    await message.answer(
+        await _requisites_text(bot_info.db_id),
+        reply_markup=admin_requisites_kb(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "adm_reqs_menu", StateFilter("*"))
+async def cb_requisites_menu(
+    call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer()
+    await smart_edit(call, await _requisites_text(bot_info.db_id), admin_requisites_kb())
+
+
+@router.message(F.text == "🤝 Партнёрские боты", StateFilter("*"))
+async def msg_partners_menu(
+    message: Message, state: FSMContext, is_super_admin: bool
+) -> None:
+    if not is_super_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    partners = await db.list_bots(only_partners=True)
+    await message.answer(
+        f"🤝 <b>Партнёрские боты ({len(partners)} шт.)</b>\n\n"
+        "Добавляйте ботов друзей, смотрите подробную статистику и контролируйте взаиморасчёты:",
+        reply_markup=admin_partners_menu_kb(partners),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "adm_partners_menu", StateFilter("*"))
+async def cb_partners_menu(
+    call: CallbackQuery, state: FSMContext, is_super_admin: bool
+) -> None:
+    if not is_super_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer()
+    partners = await db.list_bots(only_partners=True)
+    await smart_edit(
+        call,
+        f"🤝 <b>Партнёрские боты ({len(partners)} шт.)</b>\n\nВыберите бота или добавьте нового:",
+        admin_partners_menu_kb(partners),
+    )
+
+
+@router.message(F.text == "👥 Пользователи", StateFilter("*"))
+async def msg_users_menu(message: Message, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    await message.answer(
+        "👥 <b>Управление пользователями (главный бот)</b>\n\nВыберите действие:",
+        reply_markup=admin_users_menu_kb(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "adm_users_menu", StateFilter("*"))
+async def cb_users_menu(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer()
+    await smart_edit(
+        call,
+        "👥 <b>Управление пользователями (главный бот)</b>\n\nВыберите действие:",
+        admin_users_menu_kb(),
+    )
+
+
+@router.message(F.text == "📣 Рассылка", StateFilter("*"))
+async def msg_broadcast_start(
+    message: Message,
+    state: FSMContext,
+    bot_info: BotInfo,
+    is_super_admin: bool,
+    is_bot_admin: bool,
+) -> None:
+    if not is_bot_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    if is_super_admin:
+        bots = await db.list_bots(only_active=True)
+        selected = [bot_info.db_id]
+        await state.set_state(AdminStates.broadcast_select_bots)
+        await state.update_data(bc_bot_ids=selected)
+        await message.answer(
+            "📣 <b>Выберите ботов, по которым запустить рассылку:</b>",
+            reply_markup=admin_broadcast_bots_kb(bots, set(selected)),
+            parse_mode="HTML",
+        )
+    else:
+        await state.set_state(AdminStates.broadcast_content)
+        await state.update_data(bc_bot_ids=[bot_info.db_id])
+        await message.answer(
+            "📣 Отправьте сообщение для рассылки пользователям вашего бота (текст или фото с подписью):",
+            reply_markup=admin_cancel_kb("adm_cancel_any"),
+        )
+
+
+@router.message(F.text == "📢 Каналы подписки", StateFilter("*"))
+async def msg_channels(message: Message, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    channels = await db.get_channels()
+    text = (
+        "📢 <b>Обязательная подписка</b>\n\n"
+        + (
+            "Нажмите на канал, чтобы выбрать, в каких ботах он обязателен, или удалить его:"
+            if channels
+            else "Каналы не добавлены."
+        )
+    )
+    await message.answer(text, reply_markup=admin_channels_menu_kb(channels), parse_mode="HTML")
+
+
+@router.callback_query(F.data == "adm_ch_list", StateFilter("*"))
+async def cb_ch_list(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer()
+    channels = await db.get_channels()
+    await smart_edit(
+        call,
+        "📢 <b>Обязательная подписка</b>\n\nВыберите канал для настройки по ботам:",
+        admin_channels_menu_kb(channels),
+    )
+
+
+@router.message(F.text == "🌐 VPN / Прокси", StateFilter("*"))
+async def msg_vpn_menu(message: Message, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    await message.answer(
+        await _vpn_menu_text(), reply_markup=admin_vpn_menu_kb(), parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data == "adm_vpn_menu", StateFilter("*"))
+async def cb_vpn_menu(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin:
+        return
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer()
+    await smart_edit(call, await _vpn_menu_text(), admin_vpn_menu_kb())
+
+
+@router.message(F.text == "📊 Статистика", StateFilter("*"))
+async def msg_stats(
+    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin or not message.from_user:
+        return
+    await _cleanup_admin_state(state, message.from_user.id)
+    stats = await db.get_bot_detailed_stats(bot_info.db_id)
+    text = _format_bot_stats(bot_info.name, stats, is_partner=not bot_info.is_main)
+    await message.answer(text, parse_mode="HTML")
+
+
+@router.message(Command("export_db"), StateFilter("*"))
+async def cmd_export_db(message: Message, is_super_admin: bool) -> None:
+    if not is_super_admin:
+        return
+    if db.is_pg:
+        await message.answer(
+            "☁️ Бот работает на облачной PostgreSQL (Neon) — все данные, боты и .session хранятся там автоматически."
+        )
+        return
+    if not Path(DB_PATH).exists():
+        await message.answer("❌ Файл базы данных не найден.")
+        return
+    await message.answer_document(FSInputFile(DB_PATH), caption="📁 Резервная копия shop.db")
+
+
+# ==============================================================================
+# 2. DEPOSIT APPROVAL / REJECTION
+# ==============================================================================
+
+
+@router.callback_query(F.data.startswith("dep_approve:"), StateFilter("*"))
 async def cb_dep_approve(
     call: CallbackQuery, bot: Bot, bot_info: BotInfo, is_bot_admin: bool
 ) -> None:
@@ -177,7 +529,7 @@ async def cb_dep_approve(
             pass
 
 
-@router.callback_query(F.data.startswith("dep_reject:"))
+@router.callback_query(F.data.startswith("dep_reject:"), StateFilter("*"))
 async def cb_dep_reject(
     call: CallbackQuery, bot: Bot, bot_info: BotInfo, is_bot_admin: bool
 ) -> None:
@@ -213,39 +565,12 @@ async def cb_dep_reject(
             pass
 
 
-# ---------------- STOCK & COUNTRIES (EACH BOT ADMIN MANAGES THEIR OWN) ----------------
+# ==============================================================================
+# 3. СТРАНЫ И СКЛАД
+# ==============================================================================
 
 
-@router.message(F.text == "📦 Товары и страны")
-async def msg_stock_menu(
-    message: Message, state: FSMContext, is_bot_admin: bool
-) -> None:
-    if not is_bot_admin:
-        return
-    await state.clear()
-    await tg_manager.cancel_login(message.from_user.id)  # type: ignore[union-attr]
-    await message.answer(
-        "📦 <b>Управление товарами и странами</b>\n\nВыберите действие:",
-        reply_markup=admin_stock_menu_kb(),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "adm_stock_menu")
-async def cb_stock_menu(call: CallbackQuery, state: FSMContext, is_bot_admin: bool) -> None:
-    if not is_bot_admin:
-        return
-    await state.clear()
-    await tg_manager.cancel_login(call.from_user.id)
-    await call.answer()
-    await smart_edit(
-        call,
-        "📦 <b>Управление товарами и странами</b>\n\nВыберите действие:",
-        admin_stock_menu_kb(),
-    )
-
-
-@router.callback_query(F.data == "adm_add_country")
+@router.callback_query(F.data == "adm_add_country", StateFilter("*"))
 async def cb_add_country(call: CallbackQuery, state: FSMContext, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -264,7 +589,10 @@ async def msg_add_country_name(message: Message, state: FSMContext, is_bot_admin
         return
     name = (message.text or "").strip()
     if not name or len(name) > 40:
-        await message.answer("❌ Введите корректное название (до 40 символов):")
+        await message.answer(
+            "❌ Введите корректное название страны (до 40 символов):",
+            reply_markup=admin_cancel_kb("adm_stock_menu"),
+        )
         return
     await state.update_data(country_name=name)
     await state.set_state(AdminStates.add_country_flag)
@@ -282,7 +610,10 @@ async def msg_add_country_flag(message: Message, state: FSMContext, is_bot_admin
         return
     flag = (message.text or "").strip()
     if not flag or len(flag) > 10:
-        await message.answer("❌ Отправьте эмодзи-флаг (например: 🇺🇸):")
+        await message.answer(
+            "❌ Отправьте эмодзи-флаг (например: 🇺🇸):",
+            reply_markup=admin_cancel_kb("adm_stock_menu"),
+        )
         return
     await state.update_data(country_flag=flag)
     await state.set_state(AdminStates.add_country_price)
@@ -305,7 +636,10 @@ async def msg_add_country_price(
         if price <= 0:
             raise ValueError
     except ValueError:
-        await message.answer("❌ Введите положительное число (например: 120):")
+        await message.answer(
+            "❌ Введите положительное число (например: 120):",
+            reply_markup=admin_cancel_kb("adm_stock_menu"),
+        )
         return
 
     data = await state.get_data()
@@ -325,16 +659,19 @@ async def msg_add_country_price(
     await message.answer(
         f"✅ <b>Страна добавлена!</b>\n\n"
         f"{flag} <b>{name}</b> — <b>{price:g} ₽</b>\n\n"
-        f"Теперь вы можете загрузить в неё аккаунты:",
+        f"Можете сразу загрузить аккаунты или пропустить (страна будет видна со статусом «Нет в наличии»):",
         reply_markup=admin_add_acc_method_kb(cid),
         parse_mode="HTML",
     )
 
 
-@router.callback_query(F.data == "adm_list_countries")
-async def cb_list_countries(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
+@router.callback_query(F.data == "adm_list_countries", StateFilter("*"))
+async def cb_list_countries(
+    call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
     if not is_bot_admin:
         return
+    await state.clear()
     await call.answer()
     countries = await db.list_countries(bot_info.db_id, only_in_stock=False)
     if not countries:
@@ -351,10 +688,13 @@ async def cb_list_countries(call: CallbackQuery, bot_info: BotInfo, is_bot_admin
     )
 
 
-@router.callback_query(F.data.startswith("adm_manage_country:"))
-async def cb_manage_country(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
+@router.callback_query(F.data.startswith("adm_manage_country:"), StateFilter("*"))
+async def cb_manage_country(
+    call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
     if not is_bot_admin:
         return
+    await state.clear()
     await call.answer()
     cid = int(call.data.split(":")[1])
     c = await db.get_country(bot_info.db_id, cid)
@@ -369,7 +709,7 @@ async def cb_manage_country(call: CallbackQuery, bot_info: BotInfo, is_bot_admin
     await smart_edit(call, text, admin_country_manage_kb(cid))
 
 
-@router.callback_query(F.data.startswith("adm_edit_price:"))
+@router.callback_query(F.data.startswith("adm_edit_price:"), StateFilter("*"))
 async def cb_edit_price(call: CallbackQuery, state: FSMContext, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -390,17 +730,20 @@ async def msg_edit_price(
 ) -> None:
     if not is_bot_admin:
         return
+    data = await state.get_data()
+    cid = int(data["country_id"])
     raw = (message.text or "").replace(" ", "").replace(",", ".")
     try:
         price = round(float(raw), 2)
         if price <= 0:
             raise ValueError
     except ValueError:
-        await message.answer("❌ Введите положительное число:")
+        await message.answer(
+            "❌ Введите положительное число:",
+            reply_markup=admin_cancel_kb(f"adm_manage_country:{cid}"),
+        )
         return
 
-    data = await state.get_data()
-    cid = int(data["country_id"])
     await state.clear()
     await db.update_country_price(bot_info.db_id, cid, price)
     await message.answer(
@@ -410,7 +753,7 @@ async def msg_edit_price(
     )
 
 
-@router.callback_query(F.data.startswith("adm_del_country_ask:"))
+@router.callback_query(F.data.startswith("adm_del_country_ask:"), StateFilter("*"))
 async def cb_del_country_ask(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -426,7 +769,7 @@ async def cb_del_country_ask(call: CallbackQuery, bot_info: BotInfo, is_bot_admi
     )
 
 
-@router.callback_query(F.data.startswith("adm_del_country_yes:"))
+@router.callback_query(F.data.startswith("adm_del_country_yes:"), StateFilter("*"))
 async def cb_del_country_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -438,7 +781,7 @@ async def cb_del_country_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_admi
     await smart_edit(call, "✅ Страна и её файлы удалены.", admin_stock_menu_kb())
 
 
-@router.callback_query(F.data.startswith("adm_clear_country_ask:"))
+@router.callback_query(F.data.startswith("adm_clear_country_ask:"), StateFilter("*"))
 async def cb_clear_country_ask(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -455,7 +798,7 @@ async def cb_clear_country_ask(call: CallbackQuery, bot_info: BotInfo, is_bot_ad
     )
 
 
-@router.callback_query(F.data.startswith("adm_clear_country_yes:"))
+@router.callback_query(F.data.startswith("adm_clear_country_yes:"), StateFilter("*"))
 async def cb_clear_country_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -471,7 +814,7 @@ async def cb_clear_country_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_ad
     )
 
 
-@router.callback_query(F.data == "adm_clear_all_ask")
+@router.callback_query(F.data == "adm_clear_all_ask", StateFilter("*"))
 async def cb_clear_all_ask(call: CallbackQuery, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -484,7 +827,7 @@ async def cb_clear_all_ask(call: CallbackQuery, is_bot_admin: bool) -> None:
     )
 
 
-@router.callback_query(F.data == "adm_clear_all_yes")
+@router.callback_query(F.data == "adm_clear_all_yes", StateFilter("*"))
 async def cb_clear_all_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -499,54 +842,18 @@ async def cb_clear_all_yes(call: CallbackQuery, bot_info: BotInfo, is_bot_admin:
     )
 
 
-# ---------------- ADD ACCOUNTS (FILE UPLOAD OR PHONE+CODE+2FA) ----------------
+# ==============================================================================
+# 4. ЗАГРУЗКА АККАУНТОВ (ФАЙЛЫ ИЛИ ВХОД ПО НОМЕРУ + КНОПОЧНЫЙ КОД + 2FA)
+# ==============================================================================
 
 
-@router.message(F.text == "➕ Загрузить аккаунт")
-async def msg_add_acc_menu(
-    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
-) -> None:
-    if not is_bot_admin:
-        return
-    await state.clear()
-    await tg_manager.cancel_login(message.from_user.id)  # type: ignore[union-attr]
-    countries = await db.list_countries(bot_info.db_id, only_in_stock=False)
-    if not countries:
-        await message.answer(
-            "❌ Сначала добавьте хотя бы одну страну в разделе «📦 Товары и страны».",
-            reply_markup=admin_stock_menu_kb(),
-        )
-        return
-    await message.answer(
-        "📤 <b>Выберите страну, в которую загрузить аккаунты:</b>",
-        reply_markup=admin_countries_kb(countries, "adm_pick_method"),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "adm_add_acc_menu")
-async def cb_add_acc_menu(
+@router.callback_query(F.data.startswith("adm_pick_method:"), StateFilter("*"))
+async def cb_pick_method(
     call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
 ) -> None:
     if not is_bot_admin:
         return
-    await state.clear()
-    await call.answer()
-    countries = await db.list_countries(bot_info.db_id, only_in_stock=False)
-    if not countries:
-        await smart_edit(call, "❌ Сначала добавьте хотя бы одну страну.", admin_stock_menu_kb())
-        return
-    await smart_edit(
-        call,
-        "📤 <b>Выберите страну, в которую загрузить аккаунты:</b>",
-        admin_countries_kb(countries, "adm_pick_method"),
-    )
-
-
-@router.callback_query(F.data.startswith("adm_pick_method:"))
-async def cb_pick_method(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
-    if not is_bot_admin:
-        return
+    await _cleanup_admin_state(state, call.from_user.id)
     await call.answer()
     cid = int(call.data.split(":")[1])
     c = await db.get_country(bot_info.db_id, cid)
@@ -559,7 +866,7 @@ async def cb_pick_method(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: b
     )
 
 
-@router.callback_query(F.data.startswith("adm_upload_file:"))
+@router.callback_query(F.data.startswith("adm_upload_file:"), StateFilter("*"))
 async def cb_upload_file_start(
     call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
 ) -> None:
@@ -579,7 +886,7 @@ async def cb_upload_file_start(
         f"• файлы <code>.session</code> (Telethon)\n"
         f"• пары <code>.session</code> + <code>.json</code>\n"
         f"• или <code>.zip</code> архив с любым количеством сессий\n\n"
-        f"Когда закончите — нажмите кнопку ниже.",
+        f"Когда закончите или передумаете — нажмите кнопку ниже:",
         admin_finish_upload_kb(),
     )
 
@@ -624,7 +931,10 @@ async def msg_upload_session_doc(
     fname = doc.file_name
     lower_name = fname.lower()
     if not (lower_name.endswith(".session") or lower_name.endswith(".json") or lower_name.endswith(".zip")):
-        await message.answer("❌ Поддерживаются только файлы `.session`, `.json` и `.zip`.")
+        await message.answer(
+            "❌ Поддерживаются только файлы `.session`, `.json` и `.zip`.",
+            reply_markup=admin_finish_upload_kb(),
+        )
         return
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -639,6 +949,7 @@ async def msg_upload_session_doc(
             await state.update_data(pending_jsons=pending_jsons)
             await message.answer(
                 f"📄 Файл <code>{fname}</code> сохранён. Теперь отправьте <code>{stem}.session</code>.",
+                reply_markup=admin_finish_upload_kb(),
                 parse_mode="HTML",
             )
             return
@@ -679,12 +990,18 @@ async def msg_upload_session_doc(
                 with zipfile.ZipFile(tmp_path, "r") as zf:
                     zf.extractall(extract_dir)
             except Exception as e:
-                await status_msg.edit_text(f"❌ Ошибка распаковки ZIP: {e}")
+                await status_msg.edit_text(
+                    f"❌ Ошибка распаковки ZIP: {e}",
+                    reply_markup=admin_finish_upload_kb(),
+                )
                 return
 
             session_files = list(extract_dir.rglob("*.session"))
             if not session_files:
-                await status_msg.edit_text("❌ В архиве не найдено ни одного файла `.session`.")
+                await status_msg.edit_text(
+                    "❌ В архиве не найдено ни одного файла `.session`.",
+                    reply_markup=admin_finish_upload_kb(),
+                )
                 return
 
             added = 0
@@ -698,6 +1015,7 @@ async def msg_upload_session_doc(
                     added += 1
                 else:
                     failed += 1
+                await asyncio.sleep(0.8)
 
             await status_msg.edit_text(
                 f"📦 <b>Импорт архива завершён!</b>\n\n"
@@ -708,19 +1026,42 @@ async def msg_upload_session_doc(
             )
 
 
-@router.callback_query(F.data == "adm_finish_upload")
+@router.message(AdminStates.upload_session_files)
+async def msg_upload_session_wrong_type(message: Message, is_bot_admin: bool) -> None:
+    if not is_bot_admin:
+        return
+    await message.answer(
+        "📁 Ожидается файл `.session`, `.json` или `.zip` (как документ).\n"
+        "Или нажмите кнопку ниже для выхода:",
+        reply_markup=admin_finish_upload_kb(),
+    )
+
+
+@router.callback_query(F.data == "adm_finish_upload", StateFilter("*"))
 async def cb_finish_upload(call: CallbackQuery, state: FSMContext, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
-    data = await state.get_data()
-    for p in (data.get("pending_jsons") or {}).values():
-        safe_delete_session_files("", p)
-    await state.clear()
-    await call.answer("✅ Загрузка завершена.")
-    await smart_edit(call, "✅ Загрузка завершена.", admin_stock_menu_kb())
+    await _cleanup_admin_state(state, call.from_user.id)
+    await call.answer("✅ Завершено.")
+    await smart_edit(call, "📦 <b>Управление товарами и странами</b>", admin_stock_menu_kb())
 
 
-@router.callback_query(F.data.startswith("adm_login_phone:"))
+# --- ВХОД ПО НОМЕРУ + INLINE-КЛАВИАТУРА ДЛЯ КОДА (АНТИФРОД!) + 2FA ---
+
+
+def _render_keypad_prompt(phone: str, device_label: str, vpn_name: str, entered: str, err: str = "") -> str:
+    masked = " ".join(entered) if entered else "_ _ _ _ _"
+    err_block = f"\n\n{err}" if err else ""
+    return (
+        f"📩 <b>Код отправлен на <code>{phone}</code></b>\n"
+        f"💻 Профиль: <b>{device_label}</b>\n"
+        f"🌐 Сеть: <code>{vpn_name}</code>\n\n"
+        f"🔢 <b>Наберите код кнопками ниже</b> (так код НЕ отправляется сообщением в чат и Telegram не блокирует сессию!):\n\n"
+        f"Код: <b><code>{masked}</code></b>{err_block}"
+    )
+
+
+@router.callback_query(F.data.startswith("adm_login_phone:"), StateFilter("*"))
 async def cb_login_phone_start(
     call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
 ) -> None:
@@ -747,13 +1088,16 @@ async def msg_login_phone(message: Message, state: FSMContext, is_bot_admin: boo
         return
     phone = (message.text or "").strip()
     if not phone or len(phone) < 7:
-        await message.answer("❌ Введите корректный номер телефона:")
+        await message.answer(
+            "❌ Введите корректный номер телефона:",
+            reply_markup=admin_cancel_kb("adm_stock_menu"),
+        )
         return
 
     data = await state.get_data()
     cid = int(data["country_id"])
 
-    wait_msg = await message.answer("⏳ Подключаюсь и отправляю код в Telegram...")
+    wait_msg = await message.answer("⏳ Подключаюсь и запрашиваю код в Telegram...")
     ok, res, device_label, vpn_name = await tg_manager.start_phone_login(
         message.from_user.id, phone, cid
     )
@@ -765,39 +1109,56 @@ async def msg_login_phone(message: Message, state: FSMContext, is_bot_admin: boo
         return
 
     await state.set_state(AdminStates.login_code)
+    await state.update_data(
+        login_phone=res,
+        login_device=device_label,
+        login_vpn=vpn_name,
+        entered_code="",
+    )
     await wait_msg.edit_text(
-        f"📩 <b>Код отправлен на номер <code>{res}</code>!</b>\n"
-        f"📱 Устройство: <b>{device_label}</b>\n"
-        f"🌐 Сеть: <code>{vpn_name}</code>\n\n"
-        f"Введите полученный код из Telegram/SMS.\n"
-        f"<i>Совет: вводите код через пробел (например <code>1 2 3 4 5</code>).</i>",
-        reply_markup=admin_cancel_kb("adm_stock_menu"),
+        _render_keypad_prompt(res, device_label, vpn_name, ""),
+        reply_markup=login_code_keypad_kb("adm_stock_menu"),
         parse_mode="HTML",
     )
 
 
-@router.message(AdminStates.login_code)
-async def msg_login_code(
-    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+async def _process_submitted_code(
+    admin_id: int,
+    code: str,
+    state: FSMContext,
+    bot_info: BotInfo,
+    call: CallbackQuery | None = None,
+    message: Message | None = None,
 ) -> None:
-    if not is_bot_admin or not message.from_user:
-        return
-    code = (message.text or "").strip()
-    res = await tg_manager.submit_login_code(message.from_user.id, code)
+    res = await tg_manager.submit_login_code(admin_id, code)
     status = res.get("status")
+    data = await state.get_data()
 
     if status == "retry":
-        await message.answer(res["error"], reply_markup=admin_cancel_kb("adm_stock_menu"))
+        await state.update_data(entered_code="")
+        txt = _render_keypad_prompt(
+            data.get("login_phone", ""),
+            data.get("login_device", ""),
+            data.get("login_vpn", ""),
+            "",
+            err=res["error"],
+        )
+        if call:
+            await smart_edit(call, txt, login_code_keypad_kb("adm_stock_menu"))
+        elif message:
+            await message.answer(txt, reply_markup=login_code_keypad_kb("adm_stock_menu"), parse_mode="HTML")
         return
 
     if status == "need_password":
         await state.set_state(AdminStates.login_password)
-        await message.answer(
+        txt = (
             "🔐 <b>На аккаунте включён облачный пароль (2FA).</b>\n\n"
-            "Введите пароль (он сохранится в базе, чтобы выдаваться покупателю):",
-            reply_markup=admin_cancel_kb("adm_stock_menu"),
-            parse_mode="HTML",
+            "Отправьте пароль сообщением (бот сразу удалит ваше сообщение из чата и сохранит пароль для покупателя):"
         )
+        if call:
+            await smart_edit(call, txt, admin_cancel_kb("adm_stock_menu"))
+        elif message:
+            await message.answer(txt, reply_markup=admin_cancel_kb("adm_stock_menu"), parse_mode="HTML")
         return
 
     if status == "ok":
@@ -810,20 +1171,91 @@ async def msg_login_code(
             json_path=res.get("json_path", ""),
             twofa_password=res.get("twofa_password", ""),
         )
-        await message.answer(
+        txt = (
             f"✅ <b>Аккаунт успешно добавлен на склад!</b>\n\n"
             f"📱 Номер: <code>{res['phone']}</code>\n"
-            f"💻 Профиль входа: <b>{res.get('device_label', 'Official')}</b>\n"
-            f"🔐 2FA: не установлен",
-            reply_markup=admin_stock_menu_kb(),
-            parse_mode="HTML",
+            f"💻 Профиль входа: <b>{res.get('device_label', 'Desktop')}</b>\n"
+            f"🔐 2FA: не установлен"
         )
+        if call:
+            await smart_edit(call, txt, admin_stock_menu_kb())
+        elif message:
+            await message.answer(txt, reply_markup=admin_stock_menu_kb(), parse_mode="HTML")
         return
 
     await state.clear()
-    await message.answer(
-        f"❌ {res.get('error', 'Неизвестная ошибка')}",
-        reply_markup=admin_stock_menu_kb(),
+    err_txt = f"❌ {res.get('error', 'Неизвестная ошибка')}"
+    if call:
+        await smart_edit(call, err_txt, admin_stock_menu_kb())
+    elif message:
+        await message.answer(err_txt, reply_markup=admin_stock_menu_kb())
+
+
+@router.callback_query(AdminStates.login_code, F.data.startswith("lkp:"))
+async def cb_login_keypad(
+    call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin:
+        return
+    key = call.data.split(":")[1]
+    data = await state.get_data()
+    entered = str(data.get("entered_code") or "")
+
+    if key == "bs":
+        entered = entered[:-1]
+        await state.update_data(entered_code=entered)
+        await call.answer()
+        await smart_edit(
+            call,
+            _render_keypad_prompt(
+                data.get("login_phone", ""),
+                data.get("login_device", ""),
+                data.get("login_vpn", ""),
+                entered,
+            ),
+            login_code_keypad_kb("adm_stock_menu"),
+        )
+        return
+
+    if key == "ok":
+        if len(entered) < 4:
+            await call.answer("Введите все цифры кода!", show_alert=True)
+            return
+        await call.answer("⏳ Выполняю вход...")
+        await _process_submitted_code(call.from_user.id, entered, state, bot_info, call=call)
+        return
+
+    if key.isdigit() and len(entered) < 6:
+        entered += key
+        await state.update_data(entered_code=entered)
+        await call.answer()
+        await smart_edit(
+            call,
+            _render_keypad_prompt(
+                data.get("login_phone", ""),
+                data.get("login_device", ""),
+                data.get("login_vpn", ""),
+                entered,
+            ),
+            login_code_keypad_kb("adm_stock_menu"),
+        )
+    else:
+        await call.answer()
+
+
+@router.message(AdminStates.login_code)
+async def msg_login_code_fallback(
+    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
+) -> None:
+    if not is_bot_admin or not message.from_user:
+        return
+    code = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await _process_submitted_code(
+        message.from_user.id, code, state, bot_info, message=message
     )
 
 
@@ -834,6 +1266,11 @@ async def msg_login_password(
     if not is_bot_admin or not message.from_user:
         return
     pwd = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
     res = await tg_manager.submit_login_password(message.from_user.id, pwd)
     status = res.get("status")
 
@@ -854,7 +1291,7 @@ async def msg_login_password(
         await message.answer(
             f"✅ <b>Аккаунт с 2FA успешно добавлен на склад!</b>\n\n"
             f"📱 Номер: <code>{res['phone']}</code>\n"
-            f"💻 Профиль входа: <b>{res.get('device_label', 'Official')}</b>\n"
+            f"💻 Профиль входа: <b>{res.get('device_label', 'Desktop')}</b>\n"
             f"🔐 Пароль 2FA: <code>{res['twofa_password']}</code>",
             reply_markup=admin_stock_menu_kb(),
             parse_mode="HTML",
@@ -865,7 +1302,7 @@ async def msg_login_password(
     await message.answer(f"❌ {res.get('error', 'Ошибка 2FA')}", reply_markup=admin_stock_menu_kb())
 
 
-@router.callback_query(F.data == "adm_check_all")
+@router.callback_query(F.data == "adm_check_all", StateFilter("*"))
 async def cb_check_all(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -876,15 +1313,23 @@ async def cb_check_all(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: boo
         return
 
     await smart_edit(
-        call, f"🔍 <b>Проверка склада...</b>\nВсего к проверке: {len(accounts)} шт.", None
+        call, f"🔍 <b>Бережная проверка склада...</b>\nВсего к проверке: {len(accounts)} шт.", None
     )
 
     alive = 0
     dead = 0
     net_err = 0
-    for acc in accounts:
+    for idx, acc in enumerate(accounts):
+        # Не дёргаем повторно сессии, проверенные менее 3 минут назад (защита от антифрода!)
+        if is_account_recently_checked(acc, max_age_minutes=3):
+            alive += 1
+            continue
+        if idx > 0:
+            await asyncio.sleep(1.2)
         sess_path, json_path = materialize_account_files(acc)
-        is_valid, _, _, is_dead = await tg_manager.validate_session(sess_path, json_path)
+        is_valid, _, _, is_dead = await tg_manager.validate_session(
+            sess_path, json_path, account_id=acc["id"]
+        )
         if is_valid:
             alive += 1
         elif is_dead:
@@ -902,49 +1347,18 @@ async def cb_check_all(call: CallbackQuery, bot_info: BotInfo, is_bot_admin: boo
     )
 
 
-# ---------------- PICTURES / SLIDES MANAGER (ALL BOT ADMINS) ----------------
+# ==============================================================================
+# 5. КАРТИНКИ ЭКРАНОВ (6 СЛАЙДОВ)
+# ==============================================================================
 
 
-@router.message(F.text == "🖼 Картинки")
-async def msg_photos_menu(
-    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
-) -> None:
-    if not is_bot_admin:
-        return
-    await state.clear()
-    photos = await db.get_bot_photos(bot_info.db_id)
-    await message.answer(
-        "🖼 <b>Картинки экранов (слайдов)</b>\n\n"
-        "✅ — картинка установлена\n"
-        "❌ — только текст\n\n"
-        "Выберите экран, чтобы загрузить или удалить фото:",
-        reply_markup=admin_photos_kb(photos),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "adm_photos_menu")
-async def cb_photos_menu(
+@router.callback_query(F.data.startswith("adm_photo:"), StateFilter("*"))
+async def cb_photo_slide_view(
     call: CallbackQuery, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
 ) -> None:
     if not is_bot_admin:
         return
     await state.clear()
-    await call.answer()
-    photos = await db.get_bot_photos(bot_info.db_id)
-    await smart_edit(
-        call,
-        "🖼 <b>Картинки экранов (слайдов)</b>\n\nВыберите экран:",
-        admin_photos_kb(photos),
-    )
-
-
-@router.callback_query(F.data.startswith("adm_photo:"))
-async def cb_photo_slide_view(
-    call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool
-) -> None:
-    if not is_bot_admin:
-        return
     await call.answer()
     slide_key = call.data.split(":")[1]
     label = PHOTO_SLIDES.get(slide_key)
@@ -960,7 +1374,7 @@ async def cb_photo_slide_view(
     )
 
 
-@router.callback_query(F.data.startswith("adm_photo_set:"))
+@router.callback_query(F.data.startswith("adm_photo_set:"), StateFilter("*"))
 async def cb_photo_slide_set(
     call: CallbackQuery, state: FSMContext, is_bot_admin: bool
 ) -> None:
@@ -973,23 +1387,30 @@ async def cb_photo_slide_set(
     await state.update_data(slide_key=slide_key)
     await smart_edit(
         call,
-        f"📸 Отправьте картинку (фото) для экрана <b>{label}</b>:",
+        f"📸 Отправьте картинку (сжатым фото) для экрана <b>{label}</b>:",
         admin_cancel_kb("adm_photos_menu"),
     )
 
 
-@router.message(AdminStates.upload_slide_photo, F.photo)
+@router.message(AdminStates.upload_slide_photo)
 async def msg_upload_slide_photo(
     message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
 ) -> None:
     if not is_bot_admin:
         return
+    if not message.photo:
+        await message.answer(
+            "❌ Отправьте именно сжатое изображение (фото, не файлом), или нажмите «Отмена»:",
+            reply_markup=admin_cancel_kb("adm_photos_menu"),
+        )
+        return
+
     data = await state.get_data()
     slide_key = str(data.get("slide_key") or "")
     label = PHOTO_SLIDES.get(slide_key, slide_key)
     await state.clear()
 
-    fid = message.photo[-1].file_id  # type: ignore[index]
+    fid = message.photo[-1].file_id
     await db.set_bot_setting(bot_info.db_id, slide_key, fid)
     photos = await db.get_bot_photos(bot_info.db_id)
     await message.answer(
@@ -999,7 +1420,7 @@ async def msg_upload_slide_photo(
     )
 
 
-@router.callback_query(F.data.startswith("adm_photo_del:"))
+@router.callback_query(F.data.startswith("adm_photo_del:"), StateFilter("*"))
 async def cb_photo_slide_del(
     call: CallbackQuery, bot_info: BotInfo, is_bot_admin: bool
 ) -> None:
@@ -1012,41 +1433,12 @@ async def cb_photo_slide_del(
     await smart_edit(call, "✅ Фото удалено. Выберите экран:", admin_photos_kb(photos))
 
 
-# ---------------- REQUISITES & LINKS (ALL BOT ADMINS) ----------------
+# ==============================================================================
+# 6. РЕКВИЗИТЫ И ССЫЛКИ
+# ==============================================================================
 
 
-async def _requisites_text(bot_id: int) -> str:
-    r = await db.get_requisites(bot_id)
-    crypto = f"<code>{r['crypto_wallet']}</code>" if r["crypto_wallet"] else "<i>не указан (скрыто)</i>"
-    sup = f"@{r['support_username'].lstrip('@')}" if r["support_username"] else "<i>не указана (скрыто)</i>"
-    rev = r["reviews_url"] if r["reviews_url"] else "<i>не указана (скрыто)</i>"
-    return (
-        "💳 <b>Настройки и реквизиты бота</b>\n\n"
-        f"🏦 <b>Банк СБП:</b> {r['sbp_bank']}\n"
-        f"📞 <b>Номер СБП:</b> <code>{r['sbp_phone']}</code>\n"
-        f"👤 <b>Получатель:</b> {r['sbp_receiver']}\n"
-        f"💎 <b>Криптокошелёк:</b> {crypto}\n"
-        f"❓ <b>Поддержка:</b> {sup}\n"
-        f"💬 <b>Отзывы (пост/канал):</b> {rev}\n\n"
-        "<i>Если ссылка на отзывы указана, после каждой покупки бот будет просить покупателя оставить отзыв с @юзернеймом бота.</i>"
-    )
-
-
-@router.message(F.text.in_({"💳 Настройки и реквизиты", "💳 Реквизиты оплаты"}))
-async def msg_requisites(
-    message: Message, state: FSMContext, bot_info: BotInfo, is_bot_admin: bool
-) -> None:
-    if not is_bot_admin:
-        return
-    await state.clear()
-    await message.answer(
-        await _requisites_text(bot_info.db_id),
-        reply_markup=admin_requisites_kb(),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data.startswith("adm_req:"))
+@router.callback_query(F.data.startswith("adm_req:"), StateFilter("*"))
 async def cb_edit_req(call: CallbackQuery, state: FSMContext, is_bot_admin: bool) -> None:
     if not is_bot_admin:
         return
@@ -1062,7 +1454,11 @@ async def cb_edit_req(call: CallbackQuery, state: FSMContext, is_bot_admin: bool
     }
     await state.set_state(AdminStates.edit_requisite)
     await state.update_data(req_key=key)
-    await smart_edit(call, f"✏️ Введите {labels.get(key, key)}:", admin_cancel_kb("adm_stock_menu"))
+    await smart_edit(
+        call,
+        f"✏️ Введите {labels.get(key, key)}:",
+        admin_cancel_kb("adm_reqs_menu"),
+    )
 
 
 @router.message(AdminStates.edit_requisite)
@@ -1072,6 +1468,12 @@ async def msg_save_req(
     if not is_bot_admin:
         return
     val = (message.text or "").strip()
+    if not val:
+        await message.answer(
+            "❌ Введите текстовое значение (или «-» чтобы очистить):",
+            reply_markup=admin_cancel_kb("adm_reqs_menu"),
+        )
+        return
     data = await state.get_data()
     key = data["req_key"]
     await state.clear()
@@ -1088,42 +1490,12 @@ async def msg_save_req(
     )
 
 
-# ---------------- PARTNER BOTS (SUPER-ADMIN ONLY) ----------------
+# ==============================================================================
+# 7. ПАРТНЁРСКИЕ БОТЫ (SUPER-ADMIN)
+# ==============================================================================
 
 
-@router.message(F.text == "🤝 Партнёрские боты")
-async def msg_partners_menu(
-    message: Message, state: FSMContext, is_super_admin: bool
-) -> None:
-    if not is_super_admin:
-        return
-    await state.clear()
-    partners = await db.list_bots(only_partners=True)
-    await message.answer(
-        f"🤝 <b>Партнёрские боты ({len(partners)} шт.)</b>\n\n"
-        "Добавляйте ботов друзей, смотрите подробную статистику и контролируйте взаиморасчёты:",
-        reply_markup=admin_partners_menu_kb(partners),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "adm_partners_menu")
-async def cb_partners_menu(
-    call: CallbackQuery, state: FSMContext, is_super_admin: bool
-) -> None:
-    if not is_super_admin:
-        return
-    await state.clear()
-    await call.answer()
-    partners = await db.list_bots(only_partners=True)
-    await smart_edit(
-        call,
-        f"🤝 <b>Партнёрские боты ({len(partners)} шт.)</b>\n\nВыберите бота или добавьте нового:",
-        admin_partners_menu_kb(partners),
-    )
-
-
-@router.callback_query(F.data == "adm_partner_add")
+@router.callback_query(F.data == "adm_partner_add", StateFilter("*"))
 async def cb_partner_add(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1142,7 +1514,10 @@ async def msg_partner_name(message: Message, state: FSMContext, is_super_admin: 
         return
     name = (message.text or "").strip()
     if not name or len(name) > 50:
-        await message.answer("❌ Введите название до 50 символов:")
+        await message.answer(
+            "❌ Введите название до 50 символов:",
+            reply_markup=admin_cancel_kb("adm_partners_menu"),
+        )
         return
     await state.update_data(p_name=name)
     await state.set_state(AdminStates.partner_token)
@@ -1183,7 +1558,10 @@ async def msg_partner_owner_id(message: Message, state: FSMContext, is_super_adm
         return
     raw = (message.text or "").strip()
     if not raw.isdigit():
-        await message.answer("❌ Введите корректный числовой Telegram ID:")
+        await message.answer(
+            "❌ Введите корректный числовой Telegram ID:",
+            reply_markup=admin_cancel_kb("adm_partners_menu"),
+        )
         return
     await state.update_data(p_owner_id=int(raw))
     await state.set_state(AdminStates.partner_percent)
@@ -1205,7 +1583,10 @@ async def msg_partner_percent(message: Message, state: FSMContext, is_super_admi
         if pct < 0 or pct > 100:
             raise ValueError
     except ValueError:
-        await message.answer("❌ Введите число от 0 до 100:")
+        await message.answer(
+            "❌ Введите число от 0 до 100:",
+            reply_markup=admin_cancel_kb("adm_partners_menu"),
+        )
         return
 
     data = await state.get_data()
@@ -1221,7 +1602,10 @@ async def msg_partner_percent(message: Message, state: FSMContext, is_super_admi
             partner_percent=pct,
         )
     except Exception as e:
-        await message.answer(f"❌ Ошибка добавления (возможно, этот токен уже добавлен): {e}")
+        await message.answer(
+            f"❌ Ошибка добавления (возможно, этот токен уже добавлен): {e}",
+            reply_markup=admin_partners_menu_kb(await db.list_bots(only_partners=True)),
+        )
         return
 
     row = await db.get_bot_by_id(new_id)
@@ -1242,10 +1626,13 @@ async def msg_partner_percent(message: Message, state: FSMContext, is_super_admi
     )
 
 
-@router.callback_query(F.data.startswith("adm_partner_view:"))
-async def cb_partner_view(call: CallbackQuery, is_super_admin: bool) -> None:
+@router.callback_query(F.data.startswith("adm_partner_view:"), StateFilter("*"))
+async def cb_partner_view(
+    call: CallbackQuery, state: FSMContext, is_super_admin: bool
+) -> None:
     if not is_super_admin:
         return
+    await state.clear()
     await call.answer()
     pid = int(call.data.split(":")[1])
     p = await db.get_bot_by_id(pid)
@@ -1263,17 +1650,19 @@ async def cb_partner_view(call: CallbackQuery, is_super_admin: bool) -> None:
     await smart_edit(call, text, admin_partner_manage_kb(pid, bool(p["is_active"])))
 
 
-@router.callback_query(F.data.startswith("adm_partner_paid:"))
-async def cb_partner_paid(call: CallbackQuery, is_super_admin: bool) -> None:
+@router.callback_query(F.data.startswith("adm_partner_paid:"), StateFilter("*"))
+async def cb_partner_paid(
+    call: CallbackQuery, state: FSMContext, is_super_admin: bool
+) -> None:
     if not is_super_admin:
         return
     pid = int(call.data.split(":")[1])
     cleared = await db.mark_partner_debt_paid(pid)
     await call.answer(f"✅ Долг сброшен ({cleared:g} ₽ отмечено как оплачено)!", show_alert=True)
-    await cb_partner_view(call, is_super_admin)
+    await cb_partner_view(call, state, is_super_admin)
 
 
-@router.callback_query(F.data.startswith("adm_partner_pct:"))
+@router.callback_query(F.data.startswith("adm_partner_pct:"), StateFilter("*"))
 async def cb_partner_pct(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1292,17 +1681,20 @@ async def cb_partner_pct(call: CallbackQuery, state: FSMContext, is_super_admin:
 async def msg_partner_edit_pct(message: Message, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
+    data = await state.get_data()
+    pid = int(data["edit_pid"])
     raw = (message.text or "").replace("%", "").replace(",", ".").strip()
     try:
         pct = round(float(raw), 2)
         if pct < 0 or pct > 100:
             raise ValueError
     except ValueError:
-        await message.answer("❌ Введите число от 0 до 100:")
+        await message.answer(
+            "❌ Введите число от 0 до 100:",
+            reply_markup=admin_cancel_kb(f"adm_partner_view:{pid}"),
+        )
         return
 
-    data = await state.get_data()
-    pid = int(data["edit_pid"])
     await state.clear()
     await db.update_partner_percent(pid, pct)
     row = await db.get_bot_by_id(pid)
@@ -1315,8 +1707,10 @@ async def msg_partner_edit_pct(message: Message, state: FSMContext, is_super_adm
     )
 
 
-@router.callback_query(F.data.startswith("adm_partner_toggle:"))
-async def cb_partner_toggle(call: CallbackQuery, is_super_admin: bool) -> None:
+@router.callback_query(F.data.startswith("adm_partner_toggle:"), StateFilter("*"))
+async def cb_partner_toggle(
+    call: CallbackQuery, state: FSMContext, is_super_admin: bool
+) -> None:
     if not is_super_admin:
         return
     pid = int(call.data.split(":")[1])
@@ -1332,10 +1726,10 @@ async def cb_partner_toggle(call: CallbackQuery, is_super_admin: bool) -> None:
     else:
         await bot_manager.stop_bot(pid)
         await call.answer("⏸ Бот приостановлен!")
-    await cb_partner_view(call, is_super_admin)
+    await cb_partner_view(call, state, is_super_admin)
 
 
-@router.callback_query(F.data.startswith("adm_partner_del_ask:"))
+@router.callback_query(F.data.startswith("adm_partner_del_ask:"), StateFilter("*"))
 async def cb_partner_del_ask(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1351,7 +1745,7 @@ async def cb_partner_del_ask(call: CallbackQuery, is_super_admin: bool) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("adm_partner_del_yes:"))
+@router.callback_query(F.data.startswith("adm_partner_del_yes:"), StateFilter("*"))
 async def cb_partner_del_yes(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1363,28 +1757,22 @@ async def cb_partner_del_yes(call: CallbackQuery, is_super_admin: bool) -> None:
     await smart_edit(call, "✅ Партнёрский бот удалён.", admin_partners_menu_kb(partners))
 
 
-# ---------------- USERS MANAGEMENT (SUPER-ADMIN ONLY) ----------------
+# ==============================================================================
+# 8. УПРАВЛЕНИЕ ПОЛЬЗОВАТЕЛЯМИ (SUPER-ADMIN, ВЕЗДЕ КНОПКА ОТМЕНЫ!)
+# ==============================================================================
 
 
-@router.message(F.text == "👥 Пользователи")
-async def msg_users_menu(message: Message, state: FSMContext, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    await state.clear()
-    await message.answer(
-        "👥 <b>Управление пользователями (главный бот)</b>\n\nВыберите действие:",
-        reply_markup=admin_users_menu_kb(),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "adm_user_balance")
+@router.callback_query(F.data == "adm_user_balance", StateFilter("*"))
 async def cb_user_balance(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
     await call.answer()
     await state.set_state(AdminStates.user_balance_id)
-    await smart_edit(call, "💰 Введите числовой Telegram ID пользователя:")
+    await smart_edit(
+        call,
+        "💰 Введите числовой Telegram ID пользователя:",
+        admin_cancel_kb("adm_users_menu"),
+    )
 
 
 @router.message(AdminStates.user_balance_id)
@@ -1394,7 +1782,10 @@ async def msg_user_balance_id(
     if not is_super_admin:
         return
     if not message.text or not message.text.strip().isdigit():
-        await message.answer("❌ Введите числовой ID:")
+        await message.answer(
+            "❌ Введите корректный числовой ID:",
+            reply_markup=admin_cancel_kb("adm_users_menu"),
+        )
         return
     uid = int(message.text.strip())
     u = await db.get_or_create_user(bot_info.db_id, uid)
@@ -1403,6 +1794,7 @@ async def msg_user_balance_id(
     await message.answer(
         f"Пользователь <code>{uid}</code>\nТекущий баланс: <b>{u['balance']:g} ₽</b>\n\n"
         f"Введите сумму изменения (например: <code>100</code> или <code>-50</code>):",
+        reply_markup=admin_cancel_kb("adm_users_menu"),
         parse_mode="HTML",
     )
 
@@ -1417,7 +1809,10 @@ async def msg_user_balance_delta(
     try:
         delta = round(float(raw), 2)
     except ValueError:
-        await message.answer("❌ Введите число (например: 100 или -50):")
+        await message.answer(
+            "❌ Введите число (например: 100 или -50):",
+            reply_markup=admin_cancel_kb("adm_users_menu"),
+        )
         return
 
     data = await state.get_data()
@@ -1443,13 +1838,17 @@ async def msg_user_balance_delta(
     )
 
 
-@router.callback_query(F.data == "adm_user_ban")
+@router.callback_query(F.data == "adm_user_ban", StateFilter("*"))
 async def cb_user_ban(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
     await call.answer()
     await state.set_state(AdminStates.user_ban_id)
-    await smart_edit(call, "🚫 Введите числовой ID пользователя для бана / разбана:")
+    await smart_edit(
+        call,
+        "🚫 Введите числовой ID пользователя для бана / разбана:",
+        admin_cancel_kb("adm_users_menu"),
+    )
 
 
 @router.message(AdminStates.user_ban_id)
@@ -1459,7 +1858,10 @@ async def msg_user_ban_id(
     if not is_super_admin:
         return
     if not message.text or not message.text.strip().isdigit():
-        await message.answer("❌ Введите числовой ID:")
+        await message.answer(
+            "❌ Введите корректный числовой ID:",
+            reply_markup=admin_cancel_kb("adm_users_menu"),
+        )
         return
     uid = int(message.text.strip())
     await state.clear()
@@ -1483,13 +1885,17 @@ async def msg_user_ban_id(
     )
 
 
-@router.callback_query(F.data == "adm_user_stats")
+@router.callback_query(F.data == "adm_user_stats", StateFilter("*"))
 async def cb_user_stats(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
     await call.answer()
     await state.set_state(AdminStates.user_stats_id)
-    await smart_edit(call, "📊 Введите числовой ID пользователя:")
+    await smart_edit(
+        call,
+        "📊 Введите числовой ID пользователя:",
+        admin_cancel_kb("adm_users_menu"),
+    )
 
 
 @router.message(AdminStates.user_stats_id)
@@ -1499,7 +1905,10 @@ async def msg_user_stats_id(
     if not is_super_admin:
         return
     if not message.text or not message.text.strip().isdigit():
-        await message.answer("❌ Введите числовой ID:")
+        await message.answer(
+            "❌ Введите корректный числовой ID:",
+            reply_markup=admin_cancel_kb("adm_users_menu"),
+        )
         return
     uid = int(message.text.strip())
     await state.clear()
@@ -1526,39 +1935,12 @@ async def msg_user_stats_id(
     await message.answer("\n".join(lines), reply_markup=admin_users_menu_kb(), parse_mode="HTML")
 
 
-# ---------------- BROADCAST (MULTI-BOT FOR SUPER-ADMIN, OWN BOT FOR PARTNER) ----------------
+# ==============================================================================
+# 9. РАССЫЛКА
+# ==============================================================================
 
 
-@router.message(F.text == "📣 Рассылка")
-async def msg_broadcast_start(
-    message: Message,
-    state: FSMContext,
-    bot_info: BotInfo,
-    is_super_admin: bool,
-    is_bot_admin: bool,
-) -> None:
-    if not is_bot_admin:
-        return
-    if is_super_admin:
-        bots = await db.list_bots(only_active=True)
-        selected = [bot_info.db_id]
-        await state.set_state(AdminStates.broadcast_select_bots)
-        await state.update_data(bc_bot_ids=selected)
-        await message.answer(
-            "📣 <b>Выберите ботов, по которым запустить рассылку:</b>",
-            reply_markup=admin_broadcast_bots_kb(bots, set(selected)),
-            parse_mode="HTML",
-        )
-    else:
-        await state.set_state(AdminStates.broadcast_content)
-        await state.update_data(bc_bot_ids=[bot_info.db_id])
-        await message.answer(
-            "📣 Отправьте сообщение для рассылки пользователям вашего бота (текст или фото с подписью):",
-            reply_markup=admin_cancel_kb("adm_stock_menu"),
-        )
-
-
-@router.callback_query(F.data.startswith("adm_bc_toggle:"))
+@router.callback_query(F.data.startswith("adm_bc_toggle:"), StateFilter("*"))
 async def cb_bc_toggle(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1579,7 +1961,7 @@ async def cb_bc_toggle(call: CallbackQuery, state: FSMContext, is_super_admin: b
     )
 
 
-@router.callback_query(F.data == "adm_bc_all")
+@router.callback_query(F.data == "adm_bc_all", StateFilter("*"))
 async def cb_bc_all(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1594,7 +1976,7 @@ async def cb_bc_all(call: CallbackQuery, state: FSMContext, is_super_admin: bool
     )
 
 
-@router.callback_query(F.data == "adm_bc_next")
+@router.callback_query(F.data == "adm_bc_next", StateFilter("*"))
 async def cb_bc_next(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1609,7 +1991,7 @@ async def cb_bc_next(call: CallbackQuery, state: FSMContext, is_super_admin: boo
         call,
         f"📣 Выбрано ботов: <b>{len(selected)}</b>\n\n"
         f"Теперь отправьте сообщение для рассылки (текст или фото с подписью):",
-        admin_cancel_kb("adm_stock_menu"),
+        admin_cancel_kb("adm_cancel_any"),
     )
 
 
@@ -1619,11 +2001,17 @@ async def msg_broadcast_send(
 ) -> None:
     if not is_bot_admin:
         return
+    if not (message.text or message.photo):
+        await message.answer(
+            "❌ Отправьте текст или фото с подписью, либо нажмите «Отмена»:",
+            reply_markup=admin_cancel_kb("adm_cancel_any"),
+        )
+        return
+
     data = await state.get_data()
     target_bot_ids: list[int] = data.get("bc_bot_ids") or [bot_info.db_id]
     await state.clear()
 
-    # If photo attached, download once so any partner bot can send it (file_id is per-bot!)
     photo_bytes: bytes | None = None
     caption_html = message.html_text if message.caption else ""
     text_html = message.html_text if message.text else ""
@@ -1685,40 +2073,12 @@ async def msg_broadcast_send(
     )
 
 
-# ---------------- FORCE-SUBSCRIBE CHANNELS (SUPER-ADMIN ONLY, PER-BOT TOGGLE) ----------------
+# ==============================================================================
+# 10. КАНАЛЫ ПОДПИСКИ (SUPER-ADMIN)
+# ==============================================================================
 
 
-@router.message(F.text == "📢 Каналы подписки")
-async def msg_channels(message: Message, state: FSMContext, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    await state.clear()
-    channels = await db.get_channels()
-    text = (
-        "📢 <b>Обязательная подписка</b>\n\n"
-        + (
-            "Нажмите на канал, чтобы выбрать, в каких ботах он обязателен, или удалить его:"
-            if channels
-            else "Каналы не добавлены."
-        )
-    )
-    await message.answer(text, reply_markup=admin_channels_menu_kb(channels), parse_mode="HTML")
-
-
-@router.callback_query(F.data == "adm_ch_list")
-async def cb_ch_list(call: CallbackQuery, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    await call.answer()
-    channels = await db.get_channels()
-    await smart_edit(
-        call,
-        "📢 <b>Обязательная подписка</b>\n\nВыберите канал для настройки по ботам:",
-        admin_channels_menu_kb(channels),
-    )
-
-
-@router.callback_query(F.data == "adm_add_ch")
+@router.callback_query(F.data == "adm_add_ch", StateFilter("*"))
 async def cb_add_ch(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1726,8 +2086,7 @@ async def cb_add_ch(call: CallbackQuery, state: FSMContext, is_super_admin: bool
     await state.set_state(AdminStates.add_channel)
     await smart_edit(
         call,
-        "📢 Добавьте бота администратором в канал, затем <b>перешлите любое сообщение</b> из него или введите его ID (<code>-100...</code>).\n\n"
-        "<i>После добавления вы сможете выбрать, на какие боты (главный и/или партнёрские) будет действовать подписка.</i>",
+        "📢 Добавьте бота администратором в канал, затем <b>перешлите любое сообщение</b> из него или введите его ID (<code>-100...</code>):",
         admin_cancel_kb("adm_ch_list"),
     )
 
@@ -1738,20 +2097,25 @@ async def msg_add_ch(
 ) -> None:
     if not is_super_admin:
         return
-    await state.clear()
     try:
         if message.forward_from_chat:
             ch_id = message.forward_from_chat.id
         elif message.text and message.text.strip().startswith("-100"):
             ch_id = int(message.text.strip())
         else:
-            await message.answer("❌ Перешлите сообщение из канала или введите ID вида `-100...`.")
+            await message.answer(
+                "❌ Перешлите сообщение из канала или введите ID вида `-100...`:",
+                reply_markup=admin_cancel_kb("adm_ch_list"),
+            )
             return
 
         me = await bot.get_me()
         member = await bot.get_chat_member(ch_id, me.id)
         if member.status not in ("administrator", "creator"):
-            await message.answer("❌ Бот должен быть администратором этого канала.")
+            await message.answer(
+                "❌ Бот должен быть администратором этого канала.",
+                reply_markup=admin_cancel_kb("adm_ch_list"),
+            )
             return
 
         chat = await bot.get_chat(ch_id)
@@ -1762,22 +2126,24 @@ async def msg_add_ch(
         else:
             url = (await bot.create_chat_invite_link(ch_id)).invite_link
 
-        # By default attach to Main Bot; super-admin can toggle any partner bots right away!
+        await state.clear()
         await db.add_channel(ch_id, chat.title or str(ch_id), url, bot_ids=[bot_info.db_id])
         bots = await db.list_bots()
         enabled = await db.get_bot_ids_for_channel(ch_id)
         await message.answer(
             f"✅ Канал <b>{chat.title}</b> добавлен!\n\n"
-            f"Выберите, в каких ботах этот канал будет обязателен для подписки\n"
-            f"<i>(не забудьте добавить выбранного партнёрского бота админом в этот канал)</i>:",
+            f"Выберите, в каких ботах этот канал будет обязателен для подписки:",
             reply_markup=admin_channel_bots_kb(ch_id, bots, enabled),
             parse_mode="HTML",
         )
     except Exception as e:
-        await message.answer(f"❌ Ошибка добавления канала: {e}")
+        await message.answer(
+            f"❌ Ошибка добавления канала: {e}",
+            reply_markup=admin_cancel_kb("adm_ch_list"),
+        )
 
 
-@router.callback_query(F.data.startswith("adm_ch_cfg:"))
+@router.callback_query(F.data.startswith("adm_ch_cfg:"), StateFilter("*"))
 async def cb_ch_cfg(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1793,7 +2159,7 @@ async def cb_ch_cfg(call: CallbackQuery, is_super_admin: bool) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("adm_ch_toggle:"))
+@router.callback_query(F.data.startswith("adm_ch_toggle:"), StateFilter("*"))
 async def cb_ch_toggle(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1811,7 +2177,7 @@ async def cb_ch_toggle(call: CallbackQuery, is_super_admin: bool) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("adm_del_ch:"))
+@router.callback_query(F.data.startswith("adm_del_ch:"), StateFilter("*"))
 async def cb_del_ch(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1822,41 +2188,12 @@ async def cb_del_ch(call: CallbackQuery, is_super_admin: bool) -> None:
     await smart_edit(call, "📢 <b>Обязательная подписка</b>", admin_channels_menu_kb(channels))
 
 
-# ---------------- VPN / PROXY (SUPER-ADMIN ONLY) ----------------
+# ==============================================================================
+# 11. VPN / ПРОКСИ И ПЕРСОНАЛЬНЫЙ API ID/HASH (SUPER-ADMIN)
+# ==============================================================================
 
 
-async def _vpn_menu_text() -> str:
-    servers = await db.list_vpn_servers()
-    xray_ok = "✅ установлен" if _find_xray_binary() else "ℹ️ не установлен (работают socks5/http)"
-    return (
-        "🌐 <b>Управление VPN / Прокси</b>\n\n"
-        f"📡 Загружено серверов: <b>{len(servers)}</b>\n"
-        f"⚙️ Движок Xray: {xray_ok}\n"
-        f"🔄 Ротация: <b>по кругу</b> (автоудаление после 3 сбоев)\n\n"
-        "Выберите действие:"
-    )
-
-
-@router.message(F.text == "🌐 VPN / Прокси")
-async def msg_vpn_menu(message: Message, state: FSMContext, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    await state.clear()
-    await message.answer(
-        await _vpn_menu_text(), reply_markup=admin_vpn_menu_kb(), parse_mode="HTML"
-    )
-
-
-@router.callback_query(F.data == "adm_vpn_menu")
-async def cb_vpn_menu(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    await state.clear()
-    await call.answer()
-    await smart_edit(call, await _vpn_menu_text(), admin_vpn_menu_kb())
-
-
-@router.callback_query(F.data == "adm_vpn_add")
+@router.callback_query(F.data == "adm_vpn_add", StateFilter("*"))
 async def cb_vpn_add(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1864,8 +2201,9 @@ async def cb_vpn_add(call: CallbackQuery, state: FSMContext, is_super_admin: boo
     await state.set_state(AdminStates.add_vpn_keys)
     await smart_edit(
         call,
-        "➕ <b>Загрузка VPN/прокси</b>\n\n"
-        "Отправьте список `socks5://` / `http://` / `vless://` ключей, ссылку подписки или `.txt` файл:",
+        "➕ <b>Загрузка прокси / VPN</b>\n\n"
+        "Отправьте список `socks5://user:pass@ip:port` / `http://...` прокси (на Railway работают сразу!) "
+        "или ключи/подписку Happ, либо `.txt` файл:",
         admin_cancel_kb("adm_vpn_menu"),
     )
 
@@ -1885,15 +2223,16 @@ async def msg_vpn_add_input(
     elif message.text:
         raw_text = message.text
     else:
-        await message.answer("❌ Отправьте текст или .txt файл.")
+        await message.answer(
+            "❌ Отправьте текст или .txt файл:",
+            reply_markup=admin_cancel_kb("adm_vpn_menu"),
+        )
         return
 
     wait_msg = await message.answer("⏳ Разбираю ключи...")
     servers, err = await fetch_subscription_or_parse(raw_text)
     if err:
-        await wait_msg.edit_text(
-            f"❌ {err}", reply_markup=admin_cancel_kb("adm_vpn_menu")
-        )
+        await wait_msg.edit_text(f"❌ {err}", reply_markup=admin_cancel_kb("adm_vpn_menu"))
         return
 
     await state.clear()
@@ -1905,7 +2244,74 @@ async def msg_vpn_add_input(
     )
 
 
-@router.callback_query(F.data == "adm_vpn_list")
+@router.callback_query(F.data == "adm_set_api", StateFilter("*"))
+async def cb_set_api(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin:
+        return
+    await call.answer()
+    await state.set_state(AdminStates.set_api_id)
+    await smart_edit(
+        call,
+        "🔑 <b>Персональный API ID / API Hash (максимальная защита от вылетов)</b>\n\n"
+        "Создайте бесплатное приложение на https://my.telegram.org/apps и введите числовой <b>App api_id</b>\n"
+        "<i>(или отправьте «-», чтобы сбросить на стандартный Telegram Desktop 2040)</i>:",
+        admin_cancel_kb("adm_vpn_menu"),
+    )
+
+
+@router.message(AdminStates.set_api_id)
+async def msg_set_api_id(message: Message, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin:
+        return
+    val = (message.text or "").strip()
+    if val == "-":
+        await state.clear()
+        await db.set_setting("custom_api_id", "")
+        await db.set_setting("custom_api_hash", "")
+        await message.answer(
+            "✅ Сброшено на стандартный Telegram Desktop (2040).\n\n" + await _vpn_menu_text(),
+            reply_markup=admin_vpn_menu_kb(),
+            parse_mode="HTML",
+        )
+        return
+    if not val.isdigit() or int(val) <= 0:
+        await message.answer(
+            "❌ Введите числовой `api_id` (или «-» для сброса):",
+            reply_markup=admin_cancel_kb("adm_vpn_menu"),
+        )
+        return
+    await state.update_data(new_api_id=val)
+    await state.set_state(AdminStates.set_api_hash)
+    await message.answer(
+        "🔑 Теперь отправьте <b>App api_hash</b> (32 символа):",
+        reply_markup=admin_cancel_kb("adm_vpn_menu"),
+        parse_mode="HTML",
+    )
+
+
+@router.message(AdminStates.set_api_hash)
+async def msg_set_api_hash(message: Message, state: FSMContext, is_super_admin: bool) -> None:
+    if not is_super_admin:
+        return
+    val = (message.text or "").strip()
+    if len(val) < 16:
+        await message.answer(
+            "❌ Некорректный `api_hash` (должен быть 32 символа). Введите ещё раз:",
+            reply_markup=admin_cancel_kb("adm_vpn_menu"),
+        )
+        return
+    data = await state.get_data()
+    await state.clear()
+    await db.set_setting("custom_api_id", str(data["new_api_id"]))
+    await db.set_setting("custom_api_hash", val)
+    await message.answer(
+        "✅ Персональные `api_id` и `api_hash` сохранены!\n\n" + await _vpn_menu_text(),
+        reply_markup=admin_vpn_menu_kb(),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data == "adm_vpn_list", StateFilter("*"))
 async def cb_vpn_list(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1921,7 +2327,7 @@ async def cb_vpn_list(call: CallbackQuery, is_super_admin: bool) -> None:
     )
 
 
-@router.callback_query(F.data.startswith("adm_vpn_del:"))
+@router.callback_query(F.data.startswith("adm_vpn_del:"), StateFilter("*"))
 async def cb_vpn_del_one(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1935,7 +2341,7 @@ async def cb_vpn_del_one(call: CallbackQuery, is_super_admin: bool) -> None:
         await smart_edit(call, f"📋 <b>Серверы ({len(servers)} шт.)</b>:", admin_vpn_list_kb(servers))
 
 
-@router.callback_query(F.data == "adm_vpn_del_all_ask")
+@router.callback_query(F.data == "adm_vpn_del_all_ask", StateFilter("*"))
 async def cb_vpn_del_all_ask(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1943,7 +2349,7 @@ async def cb_vpn_del_all_ask(call: CallbackQuery, is_super_admin: bool) -> None:
     await smart_edit(call, "⚠️ Удалить все VPN-серверы?", admin_vpn_del_all_confirm_kb())
 
 
-@router.callback_query(F.data == "adm_vpn_del_all_yes")
+@router.callback_query(F.data == "adm_vpn_del_all_yes", StateFilter("*"))
 async def cb_vpn_del_all_yes(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1952,7 +2358,7 @@ async def cb_vpn_del_all_yes(call: CallbackQuery, is_super_admin: bool) -> None:
     await smart_edit(call, f"✅ Удалено серверов: <b>{cnt}</b>.", admin_vpn_menu_kb())
 
 
-@router.callback_query(F.data == "adm_vpn_check")
+@router.callback_query(F.data == "adm_vpn_check", StateFilter("*"))
 async def cb_vpn_check_all(call: CallbackQuery, is_super_admin: bool) -> None:
     if not is_super_admin:
         return
@@ -1976,30 +2382,3 @@ async def cb_vpn_check_all(call: CallbackQuery, is_super_admin: bool) -> None:
         f"✅ Проверка завершена!\n🟢 Рабочих: <b>{alive}</b>\n🗑 Удалено: <b>{removed}</b>",
         admin_vpn_menu_kb(),
     )
-
-
-# ---------------- STATS & EXPORT DB ----------------
-
-
-@router.message(F.text == "📊 Статистика")
-async def msg_stats(message: Message, bot_info: BotInfo, is_bot_admin: bool) -> None:
-    if not is_bot_admin:
-        return
-    stats = await db.get_bot_detailed_stats(bot_info.db_id)
-    text = _format_bot_stats(bot_info.name, stats, is_partner=not bot_info.is_main)
-    await message.answer(text, parse_mode="HTML")
-
-
-@router.message(Command("export_db"))
-async def cmd_export_db(message: Message, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    if db.is_pg:
-        await message.answer(
-            "☁️ Бот работает на облачной PostgreSQL (Neon) — все данные, боты и .session хранятся там автоматически."
-        )
-        return
-    if not Path(DB_PATH).exists():
-        await message.answer("❌ Файл базы данных не найден.")
-        return
-    await message.answer_document(FSInputFile(DB_PATH), caption="📁 Резервная копия shop.db")

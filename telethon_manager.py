@@ -6,6 +6,7 @@ import random
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -24,29 +25,27 @@ from telethon.errors import (
     UserDeactivatedBanError,
     UserDeactivatedError,
 )
+from telethon.tl.types import JsonNumber, JsonObject, JsonObjectValue
 
 from config import SESSIONS_DIR, TG_API_HASH, TG_API_ID
+from database import db
 from vpn_manager import XrayTunnel, vpn_manager
 
 logger = logging.getLogger(__name__)
 
 CODE_REGEX = re.compile(r"(?:code|код)[^0-9]{0,20}(\d{5,6})|\b(\d{5})\b", re.IGNORECASE)
 
-# ВАЖНО ДЛЯ АНТИФРОДА TELEGRAM:
-# НЕЛЬЗЯ использовать мобильные официальные api_id=6 (Android) и api_id=8 (iOS) в Telethon —
-# Telegram требует для них мобильную аттестацию (SafetyNet/AppAttest) и при входе с Telethon
-# моментально кикает ВСЕ сессии на аккаунте!
-# Безопасные профили для Telethon:
-# 1) Персональный TG_API_ID/TG_API_HASH из my.telegram.org (если задан в переменных окружения)
-# 2) Официальный Telegram Desktop (api_id=2040) с правильным lang_pack="tdesktop" и реальным устройством.
+# Согласованные с MTProto Layer 233 (Telethon 1.46) профили Telegram Desktop + tz_offset.
+# Если в настройках задан персональный API_ID / API_HASH с my.telegram.org — используется он
+# (для персональных API Telegram вообще не применяет проверку сигнатуры официального клиента).
 SAFE_DESKTOP_PROFILES: list[dict[str, Any]] = [
     {
         "label": "MacBook Pro (Telegram Desktop)",
         "app_id": 2040,
         "app_hash": "b18441a1ff607e10a989891a5462e627",
         "device": "MacBook Pro",
-        "sdk": "macOS 14.6.1",
-        "app_version": "5.6.3 x64",
+        "sdk": "macOS 15.1",
+        "app_version": "6.6.2 x64",
         "lang_code": "ru",
         "system_lang_code": "ru-RU",
         "lang_pack": "tdesktop",
@@ -56,8 +55,8 @@ SAFE_DESKTOP_PROFILES: list[dict[str, Any]] = [
         "app_id": 2040,
         "app_hash": "b18441a1ff607e10a989891a5462e627",
         "device": "MacBook Air",
-        "sdk": "macOS 14.5",
-        "app_version": "5.5.5 x64",
+        "sdk": "macOS 14.7",
+        "app_version": "6.6.2 x64",
         "lang_code": "ru",
         "system_lang_code": "ru-RU",
         "lang_pack": "tdesktop",
@@ -67,15 +66,14 @@ SAFE_DESKTOP_PROFILES: list[dict[str, Any]] = [
         "app_id": 2040,
         "app_hash": "b18441a1ff607e10a989891a5462e627",
         "device": "Desktop",
-        "sdk": "Windows 11",
-        "app_version": "5.6.3 x64",
+        "sdk": "Windows 11 x64",
+        "app_version": "6.6.2 x64",
         "lang_code": "ru",
         "system_lang_code": "ru-RU",
         "lang_pack": "tdesktop",
     },
 ]
 
-# Ошибки, при которых сессия ТОЧНО мертва (а не временный сбой сети/прокси)
 DEFINITELY_DEAD_ERRORS = (
     AuthKeyUnregisteredError,
     AuthKeyDuplicatedError,
@@ -85,9 +83,29 @@ DEFINITELY_DEAD_ERRORS = (
 )
 
 
-def _pick_safe_profile() -> dict[str, Any]:
+async def _get_custom_api_creds() -> tuple[int, str]:
+    if TG_API_ID and TG_API_HASH:
+        return int(TG_API_ID), str(TG_API_HASH)
+    raw_id = await db.get_setting("custom_api_id", "")
+    raw_hash = await db.get_setting("custom_api_hash", "")
+    if raw_id.isdigit() and int(raw_id) > 0 and len(raw_hash) >= 16:
+        return int(raw_id), raw_hash.strip()
+    return 0, ""
+
+
+async def _pick_safe_profile_async() -> dict[str, Any]:
     profile = dict(random.choice(SAFE_DESKTOP_PROFILES))
-    # Если владелец задал свои TG_API_ID / TG_API_HASH от my.telegram.org — используем их (самый безопасный вариант!)
+    c_id, c_hash = await _get_custom_api_creds()
+    if c_id and c_hash:
+        profile["app_id"] = c_id
+        profile["app_hash"] = c_hash
+        profile["lang_pack"] = ""
+        profile["label"] = f"{profile['device']} (Personal API)"
+    return profile
+
+
+def _pick_safe_profile_sync() -> dict[str, Any]:
+    profile = dict(random.choice(SAFE_DESKTOP_PROFILES))
     if TG_API_ID and TG_API_HASH:
         profile["app_id"] = int(TG_API_ID)
         profile["app_hash"] = str(TG_API_HASH)
@@ -117,11 +135,10 @@ def ensure_session_meta(session_path: str, json_path: str = "") -> tuple[dict[st
     target_json = Path(json_path) if json_path else Path(session_path).with_suffix(".json")
     meta = _load_json_meta(str(target_json))
 
-    # Если родной .json уже содержит app_id/app_hash/device — НЕ трогаем его!
     if meta.get("app_id") and meta.get("app_hash") and meta.get("device"):
         return meta, str(target_json)
 
-    profile = _pick_safe_profile()
+    profile = _pick_safe_profile_sync()
     merged = {
         "app_id": int(meta.get("app_id") or meta.get("api_id") or profile["app_id"]),
         "app_hash": str(meta.get("app_hash") or meta.get("api_hash") or profile["app_hash"]),
@@ -153,6 +170,27 @@ def extract_twofa_from_json(json_path: str) -> str:
     return ""
 
 
+def is_account_recently_checked(acc: dict[str, Any], max_age_minutes: int = 30) -> bool:
+    """Returns True if account was already checked/logged-in recently so we don't spam
+    redundant MTProto connections on the account right before purchase."""
+    raw = acc.get("last_checked_at")
+    if not raw:
+        return False
+    try:
+        if isinstance(raw, datetime):
+            dt = raw
+        else:
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+        else:
+            now = datetime.now(timezone.utc)
+        age_sec = (now - dt).total_seconds()
+        return 0 <= age_sec <= (max_age_minutes * 60)
+    except Exception:
+        return False
+
+
 def _build_client(
     session_path: str,
     meta: dict[str, Any],
@@ -171,9 +209,9 @@ def _build_client(
         "app_version": str(meta["app_version"]),
         "lang_code": str(meta.get("lang_code", "ru")),
         "system_lang_code": str(meta.get("system_lang_code", "ru-RU")),
-        "connection_retries": 2,
+        "connection_retries": 1,
         "retry_delay": 1,
-        "timeout": 15,
+        "timeout": 10,
         "use_ipv6": False,
         "receive_updates": False,
     }
@@ -182,17 +220,35 @@ def _build_client(
 
     client = TelegramClient(session_str, api_id, api_hash, **kwargs)
 
-    # Критично: выставляем правильный lang_pack в InitConnectionRequest для Telegram Desktop (2040)
     lang_pack = str(meta.get("lang_pack") or "")
     if not lang_pack and api_id == 2040:
         lang_pack = "tdesktop"
-    if lang_pack and hasattr(client, "_init_request"):
+    if hasattr(client, "_init_request"):
         try:
-            client._init_request.lang_pack = lang_pack
+            if lang_pack:
+                client._init_request.lang_pack = lang_pack
+            if api_id == 2040:
+                client._init_request.params = JsonObject(
+                    [JsonObjectValue("tz_offset", JsonNumber(10800))]
+                )
         except Exception:
             pass
 
     return client
+
+
+async def _safe_disconnect(client: Optional[TelegramClient]) -> None:
+    if client is None:
+        return
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=4.0)
+    except Exception:
+        pass
+    try:
+        if getattr(client, "session", None) is not None and hasattr(client.session, "close"):
+            client.session.close()
+    except Exception:
+        pass
 
 
 def _is_network_error(exc: Exception) -> bool:
@@ -202,7 +258,7 @@ def _is_network_error(exc: Exception) -> bool:
         return True
     if any(k in name for k in ("proxy", "socks", "timeout", "connection")):
         return True
-    if any(k in msg for k in ("proxy", "socks", "timed out", "unreachable", "connection", "xray")):
+    if any(k in msg for k in ("proxy", "socks", "timed out", "unreachable", "connection")):
         return True
     return False
 
@@ -230,7 +286,7 @@ def safe_delete_session_files(session_path: str, json_path: str = "") -> None:
 
 def materialize_account_files(acc: dict[str, Any]) -> tuple[str, str]:
     """Ensures .session and .json files exist locally on disk by restoring them from DB blobs
-    if the container filesystem was wiped (e.g. Railway / Render restart)."""
+    if the container filesystem was wiped."""
     sess_path = str(acc.get("session_path") or "")
     json_path = str(acc.get("json_path") or "")
     sess_bytes = acc.get("session_data")
@@ -281,63 +337,68 @@ class TelethonManager:
         return lock
 
     async def validate_session(
-        self, session_path: str, json_path: str = ""
+        self, session_path: str, json_path: str = "", account_id: Optional[int] = None
     ) -> tuple[bool, str, str, bool]:
         """Checks whether a .session file is alive and authorized.
-        Returns (is_valid, phone, error_message, is_definitely_dead).
-        is_definitely_dead is True ONLY if Telegram confirmed the session is revoked/banned,
-        NEVER on temporary network/proxy errors!"""
-        if not Path(session_path).exists():
+        Returns (is_valid, phone, error_message, is_definitely_dead)."""
+        if not session_path or not Path(session_path).exists():
             return False, "", "Файл сессии не найден на диске", True
 
-        meta, _ = ensure_session_meta(session_path, json_path)
+        meta, ensured_json = ensure_session_meta(session_path, json_path)
 
         async def _op(proxy_tuple: Optional[tuple]) -> tuple[bool, str, str, bool]:
             client: Optional[TelegramClient] = None
             try:
                 client = _build_client(session_path, meta, proxy_tuple)
-                await asyncio.wait_for(client.connect(), timeout=15)
-                if not await client.is_user_authorized():
+                await asyncio.wait_for(client.connect(), timeout=12)
+                if not await asyncio.wait_for(client.is_user_authorized(), timeout=8):
                     return False, "", "Сессия не авторизована (вылетела или удалена)", True
-                me = await client.get_me()
+                me = await asyncio.wait_for(client.get_me(), timeout=8)
                 phone = f"+{me.phone}" if me and me.phone else "Не указан"
                 return True, phone, "", False
             except DEFINITELY_DEAD_ERRORS as e:
                 return False, "", f"Сессия отозвана/забанена: {e}", True
             finally:
-                if client is not None:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
+                await _safe_disconnect(client)
 
-        async with self._get_lock(session_path):
-            try:
-                return await vpn_manager.run_with_rotation(_op, _is_network_error)
-            except Exception as e:
-                logger.warning("Временная ошибка проверки сессии %s: %s", session_path, e)
-                # Не помечаем как мёртвую при ошибке сети/таймауте!
-                return False, "", str(e), False
+        async def _locked() -> tuple[bool, str, str, bool]:
+            async with self._get_lock(session_path):
+                res = await vpn_manager.run_with_rotation(_op, _is_network_error)
+                if res[0] and account_id:
+                    await db.sync_account_session_from_disk(
+                        account_id, session_path, ensured_json, touch_checked=True
+                    )
+                return res
+
+        try:
+            return await asyncio.wait_for(_locked(), timeout=25)
+        except Exception as e:
+            logger.warning("Временная ошибка проверки сессии %s: %s", session_path, e)
+            return False, "", str(e), False
 
     async def get_login_codes(
-        self, session_path: str, json_path: str = "", limit: int = 8
+        self,
+        session_path: str,
+        json_path: str = "",
+        limit: int = 8,
+        account_id: Optional[int] = None,
     ) -> tuple[bool, list[dict[str, str]], str]:
         """Reads recent login codes from Telegram service chat (777000)."""
-        if not Path(session_path).exists():
+        if not session_path or not Path(session_path).exists():
             return False, [], "Файл сессии уже удалён."
 
-        meta, _ = ensure_session_meta(session_path, json_path)
+        meta, ensured_json = ensure_session_meta(session_path, json_path)
 
         async def _op(proxy_tuple: Optional[tuple]) -> tuple[bool, list[dict[str, str]], str]:
             client: Optional[TelegramClient] = None
             try:
                 client = _build_client(session_path, meta, proxy_tuple)
-                await asyncio.wait_for(client.connect(), timeout=15)
-                if not await client.is_user_authorized():
+                await asyncio.wait_for(client.connect(), timeout=12)
+                if not await asyncio.wait_for(client.is_user_authorized(), timeout=8):
                     return False, [], "Сессия больше не авторизована."
 
                 codes: list[dict[str, str]] = []
-                messages = await client.get_messages(777000, limit=limit)
+                messages = await asyncio.wait_for(client.get_messages(777000, limit=limit), timeout=10)
                 for msg in messages:
                     text = msg.message or ""
                     match = CODE_REGEX.search(text)
@@ -348,55 +409,62 @@ class TelethonManager:
                             codes.append({"code": code_val, "date": dt})
                 return True, codes, ""
             finally:
-                if client is not None:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
+                await _safe_disconnect(client)
 
-        async with self._get_lock(session_path):
-            try:
-                return await vpn_manager.run_with_rotation(_op, _is_network_error)
-            except Exception as e:
-                logger.warning("Ошибка чтения кодов %s: %s", session_path, e)
-                return False, [], str(e)
+        async def _locked() -> tuple[bool, list[dict[str, str]], str]:
+            async with self._get_lock(session_path):
+                res = await vpn_manager.run_with_rotation(_op, _is_network_error)
+                if res[0] and account_id:
+                    await db.sync_account_session_from_disk(
+                        account_id, session_path, ensured_json, touch_checked=True
+                    )
+                return res
+
+        try:
+            return await asyncio.wait_for(_locked(), timeout=25)
+        except Exception as e:
+            logger.warning("Ошибка чтения кодов %s: %s", session_path, e)
+            return False, [], str(e)
 
     async def logout_and_delete(
         self, session_path: str, json_path: str = ""
     ) -> tuple[bool, str]:
         """Logs out the bot's Telethon session from the Telegram account and deletes local files."""
-        async with self._get_lock(session_path):
-            logged_out = False
-            err_msg = ""
+        async def _locked() -> tuple[bool, str]:
+            async with self._get_lock(session_path):
+                logged_out = False
+                err_msg = ""
 
-            if Path(session_path).exists():
-                meta, _ = ensure_session_meta(session_path, json_path)
+                if session_path and Path(session_path).exists():
+                    meta, _ = ensure_session_meta(session_path, json_path)
 
-                async def _op(proxy_tuple: Optional[tuple]) -> bool:
-                    client: Optional[TelegramClient] = None
+                    async def _op(proxy_tuple: Optional[tuple]) -> bool:
+                        client: Optional[TelegramClient] = None
+                        try:
+                            client = _build_client(session_path, meta, proxy_tuple)
+                            await asyncio.wait_for(client.connect(), timeout=12)
+                            if await asyncio.wait_for(client.is_user_authorized(), timeout=8):
+                                await asyncio.wait_for(client.log_out(), timeout=8)
+                            return True
+                        finally:
+                            await _safe_disconnect(client)
+
                     try:
-                        client = _build_client(session_path, meta, proxy_tuple)
-                        await asyncio.wait_for(client.connect(), timeout=15)
-                        if await client.is_user_authorized():
-                            await client.log_out()
-                        return True
-                    finally:
-                        if client is not None:
-                            try:
-                                await client.disconnect()
-                            except Exception:
-                                pass
+                        logged_out = await vpn_manager.run_with_rotation(_op, _is_network_error)
+                    except Exception as e:
+                        logger.warning("Ошибка log_out для %s: %s", session_path, e)
+                        err_msg = str(e)
+                else:
+                    logged_out = True
 
-                try:
-                    logged_out = await vpn_manager.run_with_rotation(_op, _is_network_error)
-                except Exception as e:
-                    logger.warning("Ошибка log_out для %s: %s", session_path, e)
-                    err_msg = str(e)
-            else:
-                logged_out = True
+                safe_delete_session_files(session_path, json_path)
+                return logged_out, err_msg
 
+        try:
+            return await asyncio.wait_for(_locked(), timeout=25)
+        except Exception as e:
             safe_delete_session_files(session_path, json_path)
-            return logged_out, err_msg
+            return False, str(e)
 
     # ---------------- INTERACTIVE ADMIN LOGIN (PHONE -> CODE -> 2FA) ----------------
 
@@ -404,10 +472,7 @@ class TelethonManager:
         pending = self._pending_logins.pop(admin_id, None)
         if pending is None:
             return
-        try:
-            await pending.client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(pending.client)
         if pending.tunnel:
             await pending.tunnel.stop()
         safe_delete_session_files(pending.session_path, pending.json_path)
@@ -426,7 +491,7 @@ class TelethonManager:
         session_file = SESSIONS_DIR / f"acc_{uid_hex}.session"
         json_file = SESSIONS_DIR / f"acc_{uid_hex}.json"
 
-        profile = _pick_safe_profile()
+        profile = await _pick_safe_profile_async()
         device_label = str(profile.pop("label", profile["device"]))
         json_file.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -438,7 +503,7 @@ class TelethonManager:
 
             client = _build_client(str(session_file), profile, proxy_tuple)
             await asyncio.wait_for(client.connect(), timeout=15)
-            sent = await client.send_code_request(clean_phone)
+            sent = await asyncio.wait_for(client.send_code_request(clean_phone), timeout=15)
 
             self._pending_logins[admin_id] = PendingLogin(
                 client=client,
@@ -477,22 +542,28 @@ class TelethonManager:
             return {"status": "retry", "error": "Код должен состоять из цифр. Попробуйте ещё раз:"}
 
         try:
-            await pending.client.sign_in(
-                phone=pending.phone,
-                code=clean_code,
-                phone_code_hash=pending.phone_code_hash,
+            await asyncio.wait_for(
+                pending.client.sign_in(
+                    phone=pending.phone,
+                    code=clean_code,
+                    phone_code_hash=pending.phone_code_hash,
+                ),
+                timeout=15,
             )
-            await asyncio.sleep(0.6)
-            me = await pending.client.get_me()
+            await asyncio.sleep(0.8)
+            me = await asyncio.wait_for(pending.client.get_me(), timeout=10)
             phone = f"+{me.phone}" if me and me.phone else pending.phone
             return await self._finish_login(admin_id, pending, phone, twofa_password="")
         except SessionPasswordNeededError:
             return {"status": "need_password"}
         except PhoneCodeInvalidError:
-            return {"status": "retry", "error": "❌ Неверный код. Введите код ещё раз:"}
+            return {"status": "retry", "error": "❌ Неверный код. Проверьте цифры и попробуйте ещё раз:"}
         except PhoneCodeExpiredError:
             await self.cancel_login(admin_id)
-            return {"status": "error", "error": "❌ Код истёк. Начните вход заново."}
+            return {
+                "status": "error",
+                "error": "❌ Код аннулирован Telegram (возможно, код был переслан текстом в чате). Используйте кнопочную клавиатуру ниже!",
+            }
         except FloodWaitError as e:
             await self.cancel_login(admin_id)
             return {"status": "error", "error": f"Флуд-лимит Telegram ({e.seconds} сек)."}
@@ -508,9 +579,9 @@ class TelethonManager:
             return {"status": "error", "error": "Сессия входа не найдена. Начните заново."}
 
         try:
-            await pending.client.sign_in(password=password)
-            await asyncio.sleep(0.6)
-            me = await pending.client.get_me()
+            await asyncio.wait_for(pending.client.sign_in(password=password), timeout=15)
+            await asyncio.sleep(0.8)
+            me = await asyncio.wait_for(pending.client.get_me(), timeout=10)
             phone = f"+{me.phone}" if me and me.phone else pending.phone
             meta = _load_json_meta(pending.json_path)
             meta["twoFA"] = password
@@ -531,10 +602,7 @@ class TelethonManager:
         phone: str,
         twofa_password: str,
     ) -> dict[str, Any]:
-        try:
-            await pending.client.disconnect()
-        except Exception:
-            pass
+        await _safe_disconnect(pending.client)
         if pending.tunnel:
             await pending.tunnel.stop()
         self._pending_logins.pop(admin_id, None)
@@ -560,11 +628,7 @@ class TelethonManager:
         session_path: str,
         json_path: str,
     ) -> None:
-        if client is not None:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
+        await _safe_disconnect(client)
         if tunnel is not None:
             await tunnel.stop()
         safe_delete_session_files(session_path, json_path)
