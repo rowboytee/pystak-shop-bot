@@ -175,7 +175,11 @@ async def msg_receipt_photo(
     elif message.document:
         mime = (message.document.mime_type or "").lower()
         fname = (message.document.file_name or "").lower()
-        if mime.startswith("image/") or mime == "application/pdf" or fname.endswith((".jpg", ".jpeg", ".png", ".webp", ".pdf")):
+        if (
+            mime.startswith("image/")
+            or mime == "application/pdf"
+            or fname.endswith((".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp", ".pdf"))
+        ):
             file_id = message.document.file_id
 
     if not file_id:

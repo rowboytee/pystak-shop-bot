@@ -491,13 +491,18 @@ class Database:
             )
         return owed
 
-    async def delete_partner_bot(self, bot_id: int) -> None:
+    async def delete_partner_bot(self, bot_id: int) -> list[dict[str, Any]]:
+        accounts = await self._fetchall(
+            "SELECT session_path, json_path FROM accounts WHERE bot_id = ?", (bot_id,)
+        )
+        await self._execute("DELETE FROM accounts WHERE bot_id = ?", (bot_id,))
         await self._execute("DELETE FROM channel_bots WHERE bot_id = ?", (bot_id,))
         await self._execute("DELETE FROM bot_settings WHERE bot_id = ?", (bot_id,))
         await self._execute("DELETE FROM countries WHERE bot_id = ?", (bot_id,))
         await self._execute("DELETE FROM deposits WHERE bot_id = ?", (bot_id,))
         await self._execute("DELETE FROM bot_users WHERE bot_id = ?", (bot_id,))
         await self._execute("DELETE FROM bots WHERE id = ? AND is_main = 0", (bot_id,))
+        return accounts
 
     # ---------------- GLOBAL & PER-BOT SETTINGS ----------------
 

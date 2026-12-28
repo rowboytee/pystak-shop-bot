@@ -193,7 +193,7 @@ def order_code_kb(account_id: int) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.row(
         InlineKeyboardButton(
-            text="🔄 Обновить коды", callback_data=f"order_code:{account_id}"
+            text="🔄 Обновить код", callback_data=f"order_code:{account_id}"
         )
     )
     kb.row(
@@ -630,7 +630,6 @@ def admin_vpn_menu_kb() -> InlineKeyboardMarkup:
     kb.row(InlineKeyboardButton(text="➕ Добавить прокси / подписку", callback_data="adm_vpn_add"))
     kb.row(InlineKeyboardButton(text="📋 Список серверов (удалить)", callback_data="adm_vpn_list"))
     kb.row(InlineKeyboardButton(text="🧪 Проверить и удалить мёртвые", callback_data="adm_vpn_check"))
-    kb.row(InlineKeyboardButton(text="🔑 Задать свой API ID / Hash", callback_data="adm_set_api"))
     kb.row(InlineKeyboardButton(text="🗑 Удалить все серверы", callback_data="adm_vpn_del_all_ask"))
     return kb.as_markup()
 

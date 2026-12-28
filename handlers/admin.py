@@ -13,7 +13,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from bot_manager import BotInfo, bot_manager
-from config import DB_PATH, REFERRAL_BONUS, SESSIONS_DIR, TG_API_HASH, TG_API_ID
+from config import DB_PATH, REFERRAL_BONUS, SESSIONS_DIR
 from database import PHOTO_SLIDES, db
 from handlers.utils import smart_edit
 from keyboards import (
@@ -90,13 +90,11 @@ class AdminStates(StatesGroup):
     user_ban_id = State()
     user_stats_id = State()
 
-    # Broadcast & channels & VPN & API
+    # Broadcast & channels & VPN
     broadcast_select_bots = State()
     broadcast_content = State()
     add_channel = State()
     add_vpn_keys = State()
-    set_api_id = State()
-    set_api_hash = State()
 
 
 def _format_bot_stats(title: str, s: dict, is_partner: bool = False) -> str:
@@ -145,13 +143,10 @@ async def _requisites_text(bot_id: int) -> str:
 async def _vpn_menu_text() -> str:
     servers = await db.list_vpn_servers()
     xray_ok = "✅ установлен" if _find_xray_binary() else "ℹ️ не установлен (работают socks5/http)"
-    c_id = TG_API_ID or await db.get_setting("custom_api_id", "")
-    api_status = f"✅ Свой API ID (<code>{c_id}</code>)" if c_id else "🖥 Telegram Desktop (2040)"
     return (
-        "🌐 <b>Управление VPN / Прокси и API</b>\n\n"
+        "🌐 <b>Управление VPN / Прокси</b>\n\n"
         f"📡 Загружено серверов: <b>{len(servers)}</b>\n"
         f"⚙️ Движок Xray: {xray_ok}\n"
-        f"🔑 API для входа: {api_status}\n"
         f"🔄 Ротация: <b>по кругу</b> (автоудаление после 3 сбоев)\n\n"
         "Выберите действие:"
     )
@@ -521,7 +516,7 @@ async def cb_dep_approve(
     if call.message and call.message.caption:
         try:
             await call.message.edit_caption(
-                caption=call.message.caption + "\n\n✅ <b>ЗАЧИСЛЕНО</b>",
+                caption=call.message.html_text + "\n\n✅ <b>ЗАЧИСЛЕНО</b>",
                 reply_markup=None,
                 parse_mode="HTML",
             )
@@ -557,7 +552,7 @@ async def cb_dep_reject(
     if call.message and call.message.caption:
         try:
             await call.message.edit_caption(
-                caption=call.message.caption + "\n\n🚫 <b>ОТКЛОНЕНО</b>",
+                caption=call.message.html_text + "\n\n🚫 <b>ОТКЛОНЕНО</b>",
                 reply_markup=None,
                 parse_mode="HTML",
             )
@@ -1751,7 +1746,9 @@ async def cb_partner_del_yes(call: CallbackQuery, is_super_admin: bool) -> None:
         return
     pid = int(call.data.split(":")[1])
     await bot_manager.stop_bot(pid)
-    await db.delete_partner_bot(pid)
+    removed_accs = await db.delete_partner_bot(pid)
+    for a in removed_accs:
+        safe_delete_session_files(a["session_path"], a["json_path"])
     await call.answer("🗑 Партнёрский бот удалён.")
     partners = await db.list_bots(only_partners=True)
     await smart_edit(call, "✅ Партнёрский бот удалён.", admin_partners_menu_kb(partners))
@@ -2239,73 +2236,6 @@ async def msg_vpn_add_input(
     added, dupes = await db.add_vpn_servers(servers)
     await wait_msg.edit_text(
         f"✅ Загружено новых: <b>{added}</b> | Дублей: <b>{dupes}</b>",
-        reply_markup=admin_vpn_menu_kb(),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "adm_set_api", StateFilter("*"))
-async def cb_set_api(call: CallbackQuery, state: FSMContext, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    await call.answer()
-    await state.set_state(AdminStates.set_api_id)
-    await smart_edit(
-        call,
-        "🔑 <b>Персональный API ID / API Hash (максимальная защита от вылетов)</b>\n\n"
-        "Создайте бесплатное приложение на https://my.telegram.org/apps и введите числовой <b>App api_id</b>\n"
-        "<i>(или отправьте «-», чтобы сбросить на стандартный Telegram Desktop 2040)</i>:",
-        admin_cancel_kb("adm_vpn_menu"),
-    )
-
-
-@router.message(AdminStates.set_api_id)
-async def msg_set_api_id(message: Message, state: FSMContext, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    val = (message.text or "").strip()
-    if val == "-":
-        await state.clear()
-        await db.set_setting("custom_api_id", "")
-        await db.set_setting("custom_api_hash", "")
-        await message.answer(
-            "✅ Сброшено на стандартный Telegram Desktop (2040).\n\n" + await _vpn_menu_text(),
-            reply_markup=admin_vpn_menu_kb(),
-            parse_mode="HTML",
-        )
-        return
-    if not val.isdigit() or int(val) <= 0:
-        await message.answer(
-            "❌ Введите числовой `api_id` (или «-» для сброса):",
-            reply_markup=admin_cancel_kb("adm_vpn_menu"),
-        )
-        return
-    await state.update_data(new_api_id=val)
-    await state.set_state(AdminStates.set_api_hash)
-    await message.answer(
-        "🔑 Теперь отправьте <b>App api_hash</b> (32 символа):",
-        reply_markup=admin_cancel_kb("adm_vpn_menu"),
-        parse_mode="HTML",
-    )
-
-
-@router.message(AdminStates.set_api_hash)
-async def msg_set_api_hash(message: Message, state: FSMContext, is_super_admin: bool) -> None:
-    if not is_super_admin:
-        return
-    val = (message.text or "").strip()
-    if len(val) < 16:
-        await message.answer(
-            "❌ Некорректный `api_hash` (должен быть 32 символа). Введите ещё раз:",
-            reply_markup=admin_cancel_kb("adm_vpn_menu"),
-        )
-        return
-    data = await state.get_data()
-    await state.clear()
-    await db.set_setting("custom_api_id", str(data["new_api_id"]))
-    await db.set_setting("custom_api_hash", val)
-    await message.answer(
-        "✅ Персональные `api_id` и `api_hash` сохранены!\n\n" + await _vpn_menu_text(),
         reply_markup=admin_vpn_menu_kb(),
         parse_mode="HTML",
     )

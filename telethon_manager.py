@@ -27,17 +27,16 @@ from telethon.errors import (
 )
 from telethon.tl.types import JsonNumber, JsonObject, JsonObjectValue
 
-from config import SESSIONS_DIR, TG_API_HASH, TG_API_ID
+from config import SESSIONS_DIR
 from database import db
 from vpn_manager import XrayTunnel, vpn_manager
 
 logger = logging.getLogger(__name__)
 
-CODE_REGEX = re.compile(r"(?:code|код)[^0-9]{0,20}(\d{5,6})|\b(\d{5})\b", re.IGNORECASE)
+CODE_PRIMARY_REGEX = re.compile(r"(?:code|код)[^0-9]{0,25}(\d{5,6})", re.IGNORECASE)
+CODE_FALLBACK_REGEX = re.compile(r"\b(\d{5})\b")
 
-# Согласованные с MTProto Layer 233 (Telethon 1.46) профили Telegram Desktop + tz_offset.
-# Если в настройках задан персональный API_ID / API_HASH с my.telegram.org — используется он
-# (для персональных API Telegram вообще не применяет проверку сигнатуры официального клиента).
+# Публичные официальные профили Telegram Desktop (согласованы с MTProto Layer 233 / Telethon 1.46 + tz_offset).
 SAFE_DESKTOP_PROFILES: list[dict[str, Any]] = [
     {
         "label": "MacBook Pro (Telegram Desktop)",
@@ -83,35 +82,49 @@ DEFINITELY_DEAD_ERRORS = (
 )
 
 
-async def _get_custom_api_creds() -> tuple[int, str]:
-    if TG_API_ID and TG_API_HASH:
-        return int(TG_API_ID), str(TG_API_HASH)
-    raw_id = await db.get_setting("custom_api_id", "")
-    raw_hash = await db.get_setting("custom_api_hash", "")
-    if raw_id.isdigit() and int(raw_id) > 0 and len(raw_hash) >= 16:
-        return int(raw_id), raw_hash.strip()
-    return 0, ""
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    if 11 <= (n % 100) <= 19:
+        return many
+    rem = n % 10
+    if rem == 1:
+        return one
+    if 2 <= rem <= 4:
+        return few
+    return many
 
 
-async def _pick_safe_profile_async() -> dict[str, Any]:
-    profile = dict(random.choice(SAFE_DESKTOP_PROFILES))
-    c_id, c_hash = await _get_custom_api_creds()
-    if c_id and c_hash:
-        profile["app_id"] = c_id
-        profile["app_hash"] = c_hash
-        profile["lang_pack"] = ""
-        profile["label"] = f"{profile['device']} (Personal API)"
-    return profile
+def format_code_age_ru(age_seconds: float) -> str:
+    sec = max(0, int(age_seconds))
+    if sec < 10:
+        return "только что"
+    if sec < 60:
+        return f"{sec} {_plural_ru(sec, 'секунду', 'секунды', 'секунд')} назад"
+    mins = sec // 60
+    if mins < 60:
+        if mins == 1:
+            return "минуту назад"
+        return f"{mins} {_plural_ru(mins, 'минуту', 'минуты', 'минут')} назад"
+    hours = mins // 60
+    if hours == 1:
+        return "час назад"
+    return f"{hours} {_plural_ru(hours, 'час', 'часа', 'часов')} назад"
 
 
-def _pick_safe_profile_sync() -> dict[str, Any]:
-    profile = dict(random.choice(SAFE_DESKTOP_PROFILES))
-    if TG_API_ID and TG_API_HASH:
-        profile["app_id"] = int(TG_API_ID)
-        profile["app_hash"] = str(TG_API_HASH)
-        profile["lang_pack"] = ""
-        profile["label"] = f"{profile['device']} (Personal API)"
-    return profile
+def _extract_code_from_text(text: str) -> str:
+    if not text:
+        return ""
+    m = CODE_PRIMARY_REGEX.search(text)
+    if m:
+        return m.group(1)
+    m2 = CODE_FALLBACK_REGEX.search(text)
+    if m2:
+        return m2.group(1)
+    return ""
+
+
+def _pick_safe_profile() -> dict[str, Any]:
+    return dict(random.choice(SAFE_DESKTOP_PROFILES))
 
 
 def _load_json_meta(json_path: str) -> dict[str, Any]:
@@ -131,32 +144,50 @@ def _load_json_meta(json_path: str) -> dict[str, Any]:
 
 def ensure_session_meta(session_path: str, json_path: str = "") -> tuple[dict[str, Any], str]:
     """Ensures every .session has a persistent .json device fingerprint so parameters NEVER
-    mutate between connections. Preserves original .json untouched if present."""
+    mutate between connections. Safely normalizes Lolz/Market .json field aliases."""
     target_json = Path(json_path) if json_path else Path(session_path).with_suffix(".json")
     meta = _load_json_meta(str(target_json))
 
-    if meta.get("app_id") and meta.get("app_hash") and meta.get("device"):
-        return meta, str(target_json)
+    profile = _pick_safe_profile()
+    app_id = int(meta.get("app_id") or meta.get("api_id") or profile["app_id"])
+    app_hash = str(meta.get("app_hash") or meta.get("api_hash") or profile["app_hash"])
+    device = str(meta.get("device") or meta.get("device_model") or profile["device"])
+    sdk = str(meta.get("sdk") or meta.get("system_version") or profile["sdk"])
+    app_version = str(meta.get("app_version") or profile["app_version"])
+    lang_code = str(meta.get("lang_code") or profile["lang_code"])
+    system_lang_code = str(
+        meta.get("system_lang_code") or meta.get("system_lang_pack") or profile["system_lang_code"]
+    )
+    lang_pack = str(meta.get("lang_pack") or (profile.get("lang_pack", "") if app_id == 2040 else ""))
 
-    profile = _pick_safe_profile_sync()
-    merged = {
-        "app_id": int(meta.get("app_id") or meta.get("api_id") or profile["app_id"]),
-        "app_hash": str(meta.get("app_hash") or meta.get("api_hash") or profile["app_hash"]),
-        "device": str(meta.get("device") or profile["device"]),
-        "sdk": str(meta.get("sdk") or profile["sdk"]),
-        "app_version": str(meta.get("app_version") or profile["app_version"]),
-        "lang_code": str(meta.get("lang_code") or profile["lang_code"]),
-        "system_lang_code": str(meta.get("system_lang_code") or profile["system_lang_code"]),
-        "lang_pack": str(meta.get("lang_pack", profile.get("lang_pack", ""))),
-    }
-    for k, v in meta.items():
-        if k not in merged:
-            merged[k] = v
+    already_complete = (
+        target_json.exists()
+        and bool(meta.get("app_id"))
+        and bool(meta.get("app_hash"))
+        and bool(meta.get("device"))
+        and bool(meta.get("sdk"))
+        and bool(meta.get("app_version"))
+    )
 
-    try:
-        target_json.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception as e:
-        logger.warning("Не удалось сохранить метаданные сессии %s: %s", target_json, e)
+    merged = dict(meta)
+    merged.update(
+        {
+            "app_id": app_id,
+            "app_hash": app_hash,
+            "device": device,
+            "sdk": sdk,
+            "app_version": app_version,
+            "lang_code": lang_code,
+            "system_lang_code": system_lang_code,
+            "lang_pack": lang_pack,
+        }
+    )
+
+    if not already_complete:
+        try:
+            target_json.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            logger.warning("Не удалось сохранить метаданные сессии %s: %s", target_json, e)
 
     return merged, str(target_json)
 
@@ -204,11 +235,13 @@ def _build_client(
         session_str = session_str[:-8]
 
     kwargs: dict[str, Any] = {
-        "device_model": str(meta["device"]),
-        "system_version": str(meta["sdk"]),
-        "app_version": str(meta["app_version"]),
-        "lang_code": str(meta.get("lang_code", "ru")),
-        "system_lang_code": str(meta.get("system_lang_code", "ru-RU")),
+        "device_model": str(meta.get("device") or meta.get("device_model") or "Desktop"),
+        "system_version": str(meta.get("sdk") or meta.get("system_version") or "Windows 11 x64"),
+        "app_version": str(meta.get("app_version") or "6.6.2 x64"),
+        "lang_code": str(meta.get("lang_code") or "ru"),
+        "system_lang_code": str(
+            meta.get("system_lang_code") or meta.get("system_lang_pack") or "ru-RU"
+        ),
         "connection_retries": 1,
         "retry_delay": 1,
         "timeout": 10,
@@ -223,13 +256,14 @@ def _build_client(
     lang_pack = str(meta.get("lang_pack") or "")
     if not lang_pack and api_id == 2040:
         lang_pack = "tdesktop"
+    tz_offset = int(meta.get("tz_offset") or 10800)
     if hasattr(client, "_init_request"):
         try:
             if lang_pack:
                 client._init_request.lang_pack = lang_pack
             if api_id == 2040:
                 client._init_request.params = JsonObject(
-                    [JsonObjectValue("tz_offset", JsonNumber(10800))]
+                    [JsonObjectValue("tz_offset", JsonNumber(tz_offset))]
                 )
         except Exception:
             pass
@@ -376,42 +410,82 @@ class TelethonManager:
             logger.warning("Временная ошибка проверки сессии %s: %s", session_path, e)
             return False, "", str(e), False
 
-    async def get_login_codes(
+    async def get_latest_login_code(
         self,
         session_path: str,
         json_path: str = "",
-        limit: int = 8,
+        max_age_seconds: int = 86400,
         account_id: Optional[int] = None,
-    ) -> tuple[bool, list[dict[str, str]], str]:
-        """Reads recent login codes from Telegram service chat (777000)."""
+    ) -> tuple[bool, Optional[dict[str, Any]], str]:
+        """Reads the LATEST login code from Telegram service chat (777000).
+        If no code exists or the newest code is older than max_age_seconds (default 24h),
+        returns (True, None, '')."""
         if not session_path or not Path(session_path).exists():
-            return False, [], "Файл сессии уже удалён."
+            return False, None, "Файл сессии уже удалён."
 
         meta, ensured_json = ensure_session_meta(session_path, json_path)
 
-        async def _op(proxy_tuple: Optional[tuple]) -> tuple[bool, list[dict[str, str]], str]:
+        async def _op(proxy_tuple: Optional[tuple]) -> tuple[bool, Optional[dict[str, Any]], str]:
             client: Optional[TelegramClient] = None
             try:
                 client = _build_client(session_path, meta, proxy_tuple)
                 await asyncio.wait_for(client.connect(), timeout=12)
                 if not await asyncio.wait_for(client.is_user_authorized(), timeout=8):
-                    return False, [], "Сессия больше не авторизована."
+                    return False, None, "Сессия больше не авторизована."
 
-                codes: list[dict[str, str]] = []
-                messages = await asyncio.wait_for(client.get_messages(777000, limit=limit), timeout=10)
+                messages = []
+                try:
+                    messages = await asyncio.wait_for(client.get_messages(777000, limit=15), timeout=10)
+                except Exception:
+                    messages = []
+
+                # На чистой/восстановленной сессии entity 777000 часто ещё не в кэше —
+                # подгружаем последние диалоги и находим чат с Telegram (777000) напрямую!
+                if not messages:
+                    dialogs = await asyncio.wait_for(client.get_dialogs(limit=25), timeout=12)
+                    tg_entity = None
+                    for d in dialogs:
+                        if getattr(d, "id", None) == 777000 or getattr(d.entity, "id", None) == 777000:
+                            tg_entity = d.entity
+                            break
+                    if tg_entity is not None:
+                        messages = await asyncio.wait_for(
+                            client.get_messages(tg_entity, limit=15), timeout=10
+                        )
+
+                now_utc = datetime.now(timezone.utc)
                 for msg in messages:
-                    text = msg.message or ""
-                    match = CODE_REGEX.search(text)
-                    if match:
-                        code_val = match.group(1) or match.group(2)
-                        if code_val:
-                            dt = msg.date.strftime("%d.%m %H:%M:%S") if msg.date else ""
-                            codes.append({"code": code_val, "date": dt})
-                return True, codes, ""
+                    text = getattr(msg, "message", None) or ""
+                    code_val = _extract_code_from_text(text)
+                    if not code_val:
+                        continue
+                    msg_dt = getattr(msg, "date", None)
+                    if msg_dt is not None:
+                        if msg_dt.tzinfo is None:
+                            msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+                        age_sec = max(0.0, (now_utc - msg_dt).total_seconds())
+                        # Код старше 24 часов гарантированно не актуален
+                        if age_sec > max_age_seconds:
+                            return True, None, ""
+                        return (
+                            True,
+                            {
+                                "code": code_val,
+                                "age_seconds": int(age_sec),
+                                "age_text": format_code_age_ru(age_sec),
+                            },
+                            "",
+                        )
+                    return (
+                        True,
+                        {"code": code_val, "age_seconds": 0, "age_text": "недавно"},
+                        "",
+                    )
+                return True, None, ""
             finally:
                 await _safe_disconnect(client)
 
-        async def _locked() -> tuple[bool, list[dict[str, str]], str]:
+        async def _locked() -> tuple[bool, Optional[dict[str, Any]], str]:
             async with self._get_lock(session_path):
                 res = await vpn_manager.run_with_rotation(_op, _is_network_error)
                 if res[0] and account_id:
@@ -424,7 +498,7 @@ class TelethonManager:
             return await asyncio.wait_for(_locked(), timeout=25)
         except Exception as e:
             logger.warning("Ошибка чтения кодов %s: %s", session_path, e)
-            return False, [], str(e)
+            return False, None, str(e)
 
     async def logout_and_delete(
         self, session_path: str, json_path: str = ""
@@ -491,7 +565,7 @@ class TelethonManager:
         session_file = SESSIONS_DIR / f"acc_{uid_hex}.session"
         json_file = SESSIONS_DIR / f"acc_{uid_hex}.json"
 
-        profile = await _pick_safe_profile_async()
+        profile = _pick_safe_profile()
         device_label = str(profile.pop("label", profile["device"]))
         json_file.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
 

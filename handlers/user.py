@@ -218,7 +218,8 @@ async def cb_shop(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> 
 
 
 @router.callback_query(F.data.startswith("country:"), StateFilter("*"))
-async def cb_country_detail(call: CallbackQuery, bot_info: BotInfo) -> None:
+async def cb_country_detail(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
+    await state.clear()
     country_id = int(call.data.split(":")[1])
     country = await db.get_country(bot_info.db_id, country_id)
     if not country:
@@ -244,7 +245,8 @@ async def cb_country_detail(call: CallbackQuery, bot_info: BotInfo) -> None:
 
 
 @router.callback_query(F.data.startswith("buy:"), StateFilter("*"))
-async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> None:
+async def cb_buy_account(call: CallbackQuery, state: FSMContext, bot: Bot, bot_info: BotInfo) -> None:
+    await state.clear()
     country_id = int(call.data.split(":")[1])
     uid = call.from_user.id
     bid = bot_info.db_id
@@ -357,15 +359,24 @@ async def cb_buy_account(call: CallbackQuery, bot: Bot, bot_info: BotInfo) -> No
         if chosen.get("twofa_password")
         else "🔐 <b>Облачный пароль (2FA):</b> не установлен\n"
     )
+    twofa_step = (
+        f"5️⃣ Если попросит облачный пароль (2FA) — введите: <code>{chosen['twofa_password']}</code>\n"
+        if chosen.get("twofa_password")
+        else ""
+    )
+    last_step_num = "6️⃣" if chosen.get("twofa_password") else "5️⃣"
     success_text = (
         f"✅ <b>Покупка успешно завершена!</b>\n\n"
         f"🌍 <b>Страна:</b> {country['flag']} {country['name']}\n"
-        f"📱 <b>Номер:</b> <code>{chosen['phone']}</code>\n"
+        f"📱 <b>Номер для входа:</b> <code>{chosen['phone']}</code>  <i>(нажмите, чтобы скопировать)</i>\n"
         f"{twofa_line}\n"
-        f"<b>Как войти:</b>\n"
-        f"1. Введите номер в Telegram и запросите код.\n"
-        f"2. Нажмите <b>«📩 Получить код входа»</b> ниже.\n"
-        f"3. После успешного входа нажмите <b>«🚪 Удалить бота с аккаунта»</b>, чтобы бот вышел из сессии."
+        f"<b>📖 Как войти в аккаунт (читайте внимательно!):</b>\n"
+        f"1️⃣ Откройте Telegram у себя (телефон или ПК) → «Добавить аккаунт».\n"
+        f"2️⃣ Введите номер <code>{chosen['phone']}</code> и нажмите «Далее».\n"
+        f"3️⃣ <b>Код придёт НЕ в СМС, а прямо СЮДА, в этого бота!</b>\n"
+        f"4️⃣ Подождите 5–10 секунд и нажмите кнопку <b>«📩 Получить код входа»</b> ниже — бот выдаст вам 5-значный код.\n"
+        f"{twofa_step}"
+        f"{last_step_num} Как только зайдёте в аккаунт — нажмите <b>«🚪 Удалить бота с аккаунта»</b>."
     )
     await smart_edit(call, success_text, order_actions_kb(chosen["id"], session_closed=False))
 
@@ -427,7 +438,8 @@ async def cb_my_orders(call: CallbackQuery, state: FSMContext, bot_info: BotInfo
 
 
 @router.callback_query(F.data.startswith("order_view:"), StateFilter("*"))
-async def cb_order_view(call: CallbackQuery, bot_info: BotInfo) -> None:
+async def cb_order_view(call: CallbackQuery, state: FSMContext, bot_info: BotInfo) -> None:
+    await state.clear()
     await call.answer()
     acc_id = int(call.data.split(":")[1])
     acc = await db.get_account_by_id(bot_info.db_id, acc_id)
@@ -439,7 +451,15 @@ async def cb_order_view(call: CallbackQuery, bot_info: BotInfo) -> None:
     status_str = (
         "🔒 Бот вышел с аккаунта и удалил сессию"
         if acc["session_closed"]
-        else "🟢 Сессия активна (можно получать коды)"
+        else "🟢 Сессия активна (можно получить код)"
+    )
+    how_to = (
+        ""
+        if acc["session_closed"]
+        else (
+            "\n\n<b>Как войти:</b> введите номер в Telegram (код придёт <b>сюда в бота</b>, НЕ в СМС!), "
+            "подождите 5–10 сек. и нажмите <b>«📩 Получить код входа»</b>."
+        )
     )
     text = (
         f"📦 <b>Заказ #{acc['id']}</b>\n\n"
@@ -448,7 +468,7 @@ async def cb_order_view(call: CallbackQuery, bot_info: BotInfo) -> None:
         f"🔐 <b>Пароль 2FA:</b> <code>{twofa}</code>\n"
         f"💰 <b>Цена:</b> {acc['sold_price']:g} ₽\n"
         f"📅 <b>Дата:</b> {acc['sold_at']}\n"
-        f"📡 <b>Статус сессии:</b> {status_str}"
+        f"📡 <b>Статус сессии:</b> {status_str}{how_to}"
     )
     await smart_edit(call, text, order_actions_kb(acc_id, bool(acc["session_closed"])))
 
@@ -464,10 +484,10 @@ async def cb_order_code(call: CallbackQuery, bot_info: BotInfo) -> None:
         await call.answer("🔒 Бот уже вышел с этого аккаунта.", show_alert=True)
         return
 
-    await call.answer("🔍 Получаю коды из Telegram...")
+    await call.answer("🔍 Ищу последний код в Telegram...")
     sess_path, json_path = materialize_account_files(acc)
-    ok, codes, err = await tg_manager.get_login_codes(
-        sess_path, json_path, account_id=acc_id
+    ok, latest, err = await tg_manager.get_latest_login_code(
+        sess_path, json_path, max_age_seconds=86400, account_id=acc_id
     )
     twofa = acc["twofa_password"] or "не установлен"
 
@@ -479,23 +499,23 @@ async def cb_order_code(call: CallbackQuery, bot_info: BotInfo) -> None:
         )
         return
 
-    if codes:
-        lines = "\n".join(
-            f"{i}. <code>{c['code']}</code>  <i>({c['date']})</i>"
-            for i, c in enumerate(codes[:5], 1)
-        )
+    if latest:
         text = (
-            f"✅ <b>Коды подтверждения Telegram</b>\n\n"
+            f"✅ <b>Последний код входа в Telegram</b>\n\n"
+            f"🔑 <b>Код:</b> <code>{latest['code']}</code>  <i>(нажмите, чтобы скопировать)</i>\n"
+            f"🕒 <b>Пришёл:</b> {latest['age_text']}\n\n"
             f"📱 <b>Номер:</b> <code>{acc['phone']}</code>\n"
             f"🔐 <b>Пароль 2FA:</b> <code>{twofa}</code>\n\n"
-            f"<b>Последние коды:</b>\n{lines}"
+            f"<i>Если этот код старый — введите номер в Telegram заново, подождите 5–10 сек. и нажмите «🔄 Обновить код».</i>"
         )
     else:
         text = (
-            f"📭 <b>Коды пока не пришли</b>\n\n"
-            f"1. Введите номер <code>{acc['phone']}</code> в Telegram.\n"
-            f"2. Подождите 5–15 секунд.\n"
-            f"3. Нажмите <b>«🔄 Обновить коды»</b>.\n\n"
+            f"📭 <b>Актуального кода пока нет</b>\n\n"
+            f"<i>(Если код приходил больше суток назад — он уже устарел и не показывается.)</i>\n\n"
+            f"<b>Как получить код:</b>\n"
+            f"1️⃣ Откройте Telegram и введите номер <code>{acc['phone']}</code>.\n"
+            f"2️⃣ Нажмите «Далее» — код придёт <b>НЕ в СМС, а сюда в бота!</b>\n"
+            f"3️⃣ Подождите 5–10 секунд и нажмите <b>«🔄 Обновить код»</b> ниже.\n\n"
             f"🔐 <b>Пароль 2FA:</b> <code>{twofa}</code>"
         )
     await smart_edit(call, text, order_code_kb(acc_id))
